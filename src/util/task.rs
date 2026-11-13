@@ -7,6 +7,9 @@ use std::{
 
 /// A wrapper around implementation-specific tasks that implement the TaskImpl trait
 ///
+/// Dropping a `Task` detaches it instead of canceling it: a task which is running carries on in
+/// the background, and stopping it takes [`cancel`](Self::cancel).
+///
 /// Awaiting a `Task` yields the task's output. That output type leaves no room to report a
 /// failure, so on the backends which can detect one — tokio, smol and async-global-executor — a
 /// task which panicked resumes its panic in the awaiting task, and awaiting one which was

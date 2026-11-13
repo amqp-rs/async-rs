@@ -292,17 +292,10 @@ impl Reactor for Tokio {
         //
         // Only the kit's own binding is resolved now, so the future binds to the kit's runtime
         // rather than to whichever one happens to poll it later. An unbound kit has nothing to
-        // carry and falls back to the ambient runtime -- but at poll time, which is the only
-        // moment there is one to find: deciding here would condemn a future built on a plain
+        // carry and falls back to the ambient runtime -- but that of its first poll, which is the
+        // only moment there is one to find: deciding here would condemn a future built on a plain
         // thread even when it is later polled inside a perfectly good runtime.
         InTokioContext::new(self.bound_handle().cloned(), async move {
-            // Our siblings panic outright when there is no runtime to be found, but this one
-            // returns an io::Result, so say so properly instead of letting the caller trip over
-            // tokio's own "there is no reactor running" panic from inside connect. Asked from in
-            // here, the question is answered under whichever context InTokioContext just entered.
-            if !crate::util::inside_tokio() {
-                return Err(io::Error::other(NO_RUNTIME));
-            }
             let stream = TcpStream::connect(addr).await?;
             stream.set_nodelay(true)?;
             Ok(stream.compat())
@@ -315,6 +308,10 @@ impl Reactor for Tokio {
 /// The guard is taken and released within each `poll` rather than held across await points: an
 /// `EnterGuard` is not `Send`, and keeping one in the future's state would make the whole future
 /// `!Send`.
+///
+/// Without a handle to start from, the first poll keeps the ambient one for the later polls, which
+/// then do not depend on where they are made from. When there is none either, the future resolves
+/// to the `NO_RUNTIME` error and the wrapped one is never polled.
 ///
 /// Only the handle is kept so a pending connection does not extend the owned runtime's lifetime
 /// after the caller drops the kit. Polling it after shutdown may then fail to connect.
@@ -333,11 +330,20 @@ impl<F: Future> InTokioContext<F> {
     }
 }
 
-impl<F: Future> Future for InTokioContext<F> {
+impl<T, F: Future<Output = io::Result<T>>> Future for InTokioContext<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        if this.handle.is_none() {
+            // `sleep` and `interval` panic outright when there is no runtime to be found, but the
+            // wrapped futures return an io::Result, so say so properly instead of letting the
+            // caller trip over tokio's own "there is no reactor running" panic from inside one.
+            let Ok(handle) = Handle::try_current() else {
+                return Poll::Ready(Err(io::Error::other(NO_RUNTIME)));
+            };
+            this.handle = Some(handle);
+        }
         let _enter = this.handle.as_ref().map(Handle::enter);
         this.fut.as_mut().poll(cx)
     }
@@ -701,6 +707,26 @@ mod tests {
             .block_on(connect)
             .expect("connect polled inside a runtime");
         accepted.join().expect("accept thread").expect("accept");
+    }
+
+    // An unbound kit's future is bound by its first poll: a later one made with no runtime in
+    // scope still runs within that runtime.
+    #[test]
+    fn unbound_context_keeps_the_runtime_of_its_first_poll() {
+        let mut polled = false;
+        let mut fut = InTokioContext::new(
+            None,
+            std::future::poll_fn(move |_| match std::mem::replace(&mut polled, true) {
+                false => Poll::Pending,
+                true => Poll::Ready(Ok(crate::util::inside_tokio())),
+            }),
+        );
+        let runtime = TokioRT::new().unwrap();
+        let first = runtime.block_on(std::future::poll_fn(|cx| {
+            Poll::Ready(Pin::new(&mut fut).poll(cx))
+        }));
+        assert!(first.is_pending());
+        assert!(crate::util::simple_block_on(fut).unwrap());
     }
 
     // register hands back an io::Result too, so it owes the caller the same answer connect gives

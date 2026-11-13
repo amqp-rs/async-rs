@@ -141,4 +141,10 @@ mod tests {
         assert_sync(&runtime);
         assert_clone(&runtime);
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn registered_stream_retries_interrupted_io() {
+        crate::util::interrupt::test::interrupted_io_contract(Runtime::smol);
+    }
 }

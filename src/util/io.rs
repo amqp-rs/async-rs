@@ -1,3 +1,4 @@
+use super::interrupt::retry_interrupted;
 use crate::sys::AsSysFd;
 use std::{
     fmt,
@@ -5,6 +6,10 @@ use std::{
 };
 
 /// A synchronous IO handle
+///
+/// Its reads, writes and flushes run again for as long as the handle it wraps reports
+/// `Interrupted`, which futures-io forbids handing to an async caller: the async-io based
+/// reactors register streams through it.
 pub struct IOHandle<H: Read + Write + AsSysFd + Send + 'static>(pub(crate) H);
 
 impl<H: Read + Write + AsSysFd + Send + 'static> IOHandle<H> {
@@ -16,11 +21,11 @@ impl<H: Read + Write + AsSysFd + Send + 'static> IOHandle<H> {
 
 impl<H: Read + Write + AsSysFd + Send + 'static> Read for IOHandle<H> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
+        retry_interrupted(|| self.0.read(buf))
     }
 
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        self.0.read_vectored(bufs)
+        retry_interrupted(|| self.0.read_vectored(bufs))
     }
 
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
@@ -38,15 +43,15 @@ impl<H: Read + Write + AsSysFd + Send + 'static> Read for IOHandle<H> {
 
 impl<H: Read + Write + AsSysFd + Send + 'static> Write for IOHandle<H> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        retry_interrupted(|| self.0.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        retry_interrupted(|| self.0.flush())
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.0.write_vectored(bufs)
+        retry_interrupted(|| self.0.write_vectored(bufs))
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {

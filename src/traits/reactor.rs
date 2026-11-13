@@ -34,6 +34,9 @@ pub trait Reactor {
     /// does not pan out, or a write into a full send buffer, the read or write syscall blocks the
     /// executor thread instead of reporting `WouldBlock`, stalling every task on it with no error
     /// to go on. Set it yourself to stay portable across reactors.
+    ///
+    /// Every reactor repeats a read, write or flush for as long as the handle reports
+    /// `Interrupted`, which futures-io forbids handing to an async caller.
     fn register<H: Read + Write + AsSysFd + Send + 'static>(
         &self,
         socket: H,

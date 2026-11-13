@@ -398,45 +398,43 @@ mod task {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::util::interrupt::retry_interrupted;
     use futures_io::{AsyncRead, AsyncWrite};
     use std::{
         io::{IoSlice, IoSliceMut},
         pin::Pin,
-        task::{Context, Poll},
+        task::{Context, Poll, ready},
     };
     use tokio::io::unix::AsyncFd;
 
     pub(super) struct AsyncFdWrapper<H: Read + Write + AsSysFd>(pub(super) AsyncFd<H>);
 
-    impl<H: Read + Write + AsSysFd> AsyncFdWrapper<H> {
-        fn read<F: FnOnce(&mut AsyncFd<H>) -> io::Result<usize>>(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            f: F,
-        ) -> Option<Poll<io::Result<usize>>> {
-            Some(match self.0.poll_read_ready_mut(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Ready(Ok(mut guard)) => match guard.try_io(f) {
-                    Ok(res) => Poll::Ready(res),
-                    Err(_) => return None,
-                },
-            })
-        }
+    #[derive(Clone, Copy)]
+    enum Direction {
+        Read,
+        Write,
+    }
 
-        fn write<R, F: FnOnce(&mut AsyncFd<H>) -> io::Result<R>>(
-            mut self: Pin<&mut Self>,
+    impl<H: Read + Write + AsSysFd> AsyncFdWrapper<H> {
+        /// Run `f` once the descriptor is ready for `direction`: again for as long as the handle
+        /// reports `Interrupted`, and after the next event when it reports `WouldBlock`, which
+        /// clears the readiness.
+        fn poll_io<R>(
+            &mut self,
             cx: &mut Context<'_>,
-            f: F,
-        ) -> Option<Poll<io::Result<R>>> {
-            Some(match self.0.poll_write_ready_mut(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Ready(Ok(mut guard)) => match guard.try_io(f) {
-                    Ok(res) => Poll::Ready(res),
-                    Err(_) => return None,
-                },
-            })
+            direction: Direction,
+            mut f: impl FnMut(&mut AsyncFd<H>) -> io::Result<R>,
+        ) -> Poll<io::Result<R>> {
+            loop {
+                let ready = match direction {
+                    Direction::Read => self.0.poll_read_ready_mut(cx),
+                    Direction::Write => self.0.poll_write_ready_mut(cx),
+                };
+                let mut guard = ready!(ready)?;
+                if let Ok(result) = guard.try_io(|socket| retry_interrupted(|| f(socket))) {
+                    return Poll::Ready(result);
+                }
+            }
         }
     }
 
@@ -448,11 +446,7 @@ mod unix {
             cx: &mut Context<'_>,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
-            loop {
-                if let Some(res) = self.as_mut().read(cx, |socket| socket.get_mut().read(buf)) {
-                    return res;
-                }
-            }
+            self.poll_io(cx, Direction::Read, |socket| socket.get_mut().read(buf))
         }
 
         fn poll_read_vectored(
@@ -460,14 +454,9 @@ mod unix {
             cx: &mut Context<'_>,
             bufs: &mut [IoSliceMut<'_>],
         ) -> Poll<io::Result<usize>> {
-            loop {
-                if let Some(res) = self
-                    .as_mut()
-                    .read(cx, |socket| socket.get_mut().read_vectored(bufs))
-                {
-                    return res;
-                }
-            }
+            self.poll_io(cx, Direction::Read, |socket| {
+                socket.get_mut().read_vectored(bufs)
+            })
         }
     }
 
@@ -477,14 +466,7 @@ mod unix {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            loop {
-                if let Some(res) = self
-                    .as_mut()
-                    .write(cx, |socket| socket.get_mut().write(buf))
-                {
-                    return res;
-                }
-            }
+            self.poll_io(cx, Direction::Write, |socket| socket.get_mut().write(buf))
         }
 
         fn poll_write_vectored(
@@ -492,22 +474,13 @@ mod unix {
             cx: &mut Context<'_>,
             bufs: &[IoSlice<'_>],
         ) -> Poll<io::Result<usize>> {
-            loop {
-                if let Some(res) = self
-                    .as_mut()
-                    .write(cx, |socket| socket.get_mut().write_vectored(bufs))
-                {
-                    return res;
-                }
-            }
+            self.poll_io(cx, Direction::Write, |socket| {
+                socket.get_mut().write_vectored(bufs)
+            })
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            loop {
-                if let Some(res) = self.as_mut().write(cx, |socket| socket.get_mut().flush()) {
-                    return res;
-                }
-            }
+            self.poll_io(cx, Direction::Write, |socket| socket.get_mut().flush())
         }
 
         fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<futures_io::Result<()>> {
@@ -742,6 +715,12 @@ mod tests {
             panic!("register succeeded without a runtime");
         };
         assert!(err.to_string().contains("no tokio runtime"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn registered_stream_retries_interrupted_io() {
+        crate::util::interrupt::test::interrupted_io_contract(|| Runtime::tokio().unwrap());
     }
 
     #[test]

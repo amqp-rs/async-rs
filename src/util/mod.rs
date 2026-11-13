@@ -15,6 +15,9 @@ pub use join::*;
 mod split;
 pub use split::*;
 
+#[cfg(any(feature = "async-io", all(feature = "tokio", unix)))]
+pub(crate) mod interrupt;
+
 #[cfg(feature = "async-io")]
 mod io;
 #[cfg(feature = "async-io")]

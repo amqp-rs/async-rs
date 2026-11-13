@@ -2,23 +2,59 @@ use crate::{
     traits::AsyncToSocketAddrs,
     util::{self, SocketAddrsFromIpAddrs},
 };
-use hickory_resolver::{TokioResolver, proto::rr::IntoName};
+use hickory_resolver::{
+    ResolverBuilder, TokioResolver, net::runtime::TokioRuntimeProvider, proto::rr::IntoName,
+};
 use std::{
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
+    panic,
     str::FromStr,
     sync::OnceLock,
-    vec,
+    thread, vec,
 };
 
 static RESOLVER: OnceLock<TokioResolver> = OnceLock::new();
 
 /// Build a resolver, which binds to the tokio runtime it is used from as it opens connections.
 fn new_resolver() -> io::Result<TokioResolver> {
-    TokioResolver::builder_tokio()
-        .map_err(io::Error::other)?
-        .build()
-        .map_err(io::Error::other)
+    resolver_builder()?.build().map_err(io::Error::other)
+}
+
+/// Start a resolver from the system configuration.
+#[cfg(not(test))]
+fn resolver_builder() -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
+    TokioResolver::builder_tokio().map_err(io::Error::other)
+}
+
+/// Start a resolver for the unit tests, which must not depend on the system configuration: it
+/// may be unreadable where they run. Its only name server is a local socket which never answers,
+/// so no query leaves the machine, and a lookup which sends one stays pending.
+#[cfg(test)]
+fn resolver_builder() -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
+    use hickory_resolver::config::{
+        ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig,
+    };
+    use std::{net::UdpSocket, sync::OnceLock};
+
+    static SILENT: OnceLock<UdpSocket> = OnceLock::new();
+    let silent = match SILENT.get() {
+        Some(silent) => silent,
+        None => {
+            let silent = UdpSocket::bind("127.0.0.1:0")?;
+            SILENT.get_or_init(|| silent)
+        }
+    }
+    .local_addr()?;
+    let mut connection = ConnectionConfig::udp();
+    connection.port = silent.port();
+    let server = NameServerConfig::new(silent.ip(), true, vec![connection]);
+    let mut builder = TokioResolver::builder_with_config(
+        ResolverConfig::from_parts(None, vec![], vec![server]),
+        TokioRuntimeProvider::default(),
+    );
+    builder.options_mut().use_hosts_file = ResolveHosts::Never;
+    Ok(builder)
 }
 
 /// The shared resolver, for lookups running on a runtime the caller brought and keeps.
@@ -35,6 +71,10 @@ fn get_or_init_resolver() -> io::Result<&'static TokioResolver> {
 }
 
 /// Perform async DNS resolution using hickory-dns
+///
+/// The blocking [`ToSocketAddrs`] implementation gives each lookup a tokio runtime of its own, on
+/// a thread of its own when called within tokio, so that it can be called from a task. It still
+/// blocks its caller until the lookup completes: prefer [`AsyncToSocketAddrs`] in async code.
 #[derive(Debug, Clone)]
 pub struct HickoryToSocketAddrs<T: IntoName + Send + 'static> {
     host: T,
@@ -127,14 +167,24 @@ impl<T: IntoName + Clone + Send + 'static> ToSocketAddrs for HickoryToSocketAddr
     type Iter = SocketAddrsFromIpAddrs<vec::IntoIter<IpAddr>>;
 
     fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
-        if util::inside_tokio() {
-            return util::block_on_tokio(self.clone().lookup());
-        }
-        // Off a tokio thread, `block_on_tokio` builds a runtime which dies with this call, so the
-        // resolver has to die with it: caching one whose name-server connections are registered on
-        // a driver that is gone leaves every later lookup, from anywhere, talking to a corpse.
+        // Wherever it runs below, `lookup` is off tokio, where `block_on_tokio` builds a runtime
+        // which dies with this call, so the resolver has to die with it: caching one whose
+        // name-server connections are registered on a driver that is gone leaves every later
+        // lookup, from anywhere, talking to a corpse.
         let this = self.clone();
-        util::block_on_tokio(async move { this.lookup_with(&new_resolver()?).await })
+        let lookup =
+            move || util::block_on_tokio(async move { this.lookup_with(&new_resolver()?).await });
+        if util::inside_tokio() {
+            // `Handle::block_on` panics on a thread which is driving tasks, and anywhere else it
+            // depends on the caller's runtime being driven in the meantime. A thread of its own
+            // has no runtime to borrow, so the lookup builds one there, as it does off tokio.
+            return thread::Builder::new()
+                .name("async-rs-hickory-lookup".into())
+                .spawn(lookup)?
+                .join()
+                .unwrap_or_else(|payload| panic::resume_unwind(payload));
+        }
+        lookup()
     }
 }
 
@@ -151,6 +201,78 @@ impl<T: IntoName + Send + 'static> AsyncToSocketAddrs for HickoryToSocketAddrs<T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_resolver::proto::{ProtoError, rr::Name};
+    use std::{sync::Arc, thread::ThreadId};
+
+    /// A host which resolves without a query, the way an IP literal does, whatever the system's
+    /// resolver configuration says, and which records the thread the resolver ran on.
+    #[derive(Clone, Default)]
+    struct Literal(Arc<OnceLock<ThreadId>>);
+
+    impl Literal {
+        const ADDR: [u8; 4] = [127, 0, 0, 1];
+
+        fn resolved_on(&self) -> Option<ThreadId> {
+            self.0.get().copied()
+        }
+    }
+
+    impl IntoName for Literal {
+        fn into_name(self) -> Result<Name, ProtoError> {
+            self.0.get_or_init(|| thread::current().id());
+            Err("not a name".into())
+        }
+
+        fn to_ip(&self) -> Option<IpAddr> {
+            Some(Self::ADDR.into())
+        }
+    }
+
+    // `Handle::block_on` panics on a thread which is driving tasks, so a blocking lookup made from
+    // a task has to run somewhere else, whichever flavour its runtime is.
+    #[test]
+    fn blocking_lookup_from_a_tokio_task_runs_on_another_thread() {
+        for mut builder in [
+            tokio::runtime::Builder::new_multi_thread(),
+            tokio::runtime::Builder::new_current_thread(),
+        ] {
+            let runtime = builder.enable_all().build().expect("runtime");
+            let host = Literal::default();
+            let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
+            let (task_thread, addrs) = runtime
+                .block_on(runtime.spawn(async move {
+                    (
+                        thread::current().id(),
+                        ToSocketAddrs::to_socket_addrs(&addrs),
+                    )
+                }))
+                .expect("task");
+            assert_eq!(
+                addrs.expect("lookup").collect::<Vec<_>>(),
+                [SocketAddr::from((Literal::ADDR, 80))]
+            );
+            let resolved_on = host.resolved_on().expect("the resolver was not asked");
+            assert_ne!(resolved_on, task_thread);
+        }
+    }
+
+    // The callers which are free to block: a plain thread, and one of tokio's blocking threads,
+    // which is where `Runtime::to_socket_addrs` resolves.
+    #[test]
+    fn blocking_lookup_from_a_thread_free_to_block() {
+        let host = HickoryToSocketAddrs::new(Literal::default(), 80);
+        let expected = [SocketAddr::from((Literal::ADDR, 80))];
+
+        let addrs = ToSocketAddrs::to_socket_addrs(&host).expect("lookup");
+        assert_eq!(addrs.collect::<Vec<_>>(), expected);
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let addrs = runtime
+            .block_on(runtime.spawn_blocking(move || ToSocketAddrs::to_socket_addrs(&host)))
+            .expect("task")
+            .expect("lookup");
+        assert_eq!(addrs.collect::<Vec<_>>(), expected);
+    }
 
     fn parse(s: &str) -> (String, u16) {
         let addrs: HickoryToSocketAddrs<String> = s.parse().expect("parse");

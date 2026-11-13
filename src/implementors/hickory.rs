@@ -58,6 +58,17 @@ fn resolver_builder() -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
     Ok(builder)
 }
 
+/// Run a blocking lookup to completion on a tokio runtime which lives for this call.
+///
+/// Only the calling thread waits on it, so that thread drives it: a multi-thread runtime would
+/// start a pool of workers for a single lookup.
+fn block_on_lookup_runtime<T>(lookup: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(lookup)
+}
+
 /// The shared resolver, for lookups running on a runtime the caller brought and keeps.
 ///
 /// Only ever initialised from such a lookup: a resolver caches its name-server connections, so one
@@ -73,9 +84,10 @@ fn get_or_init_resolver() -> io::Result<&'static TokioResolver> {
 
 /// Perform async DNS resolution using hickory-dns
 ///
-/// The blocking [`ToSocketAddrs`] implementation gives each lookup a tokio runtime of its own, on
-/// a thread of its own when called within tokio, so that it can be called from a task. It still
-/// blocks its caller until the lookup completes: prefer [`AsyncToSocketAddrs`] in async code.
+/// The blocking [`ToSocketAddrs`] implementation gives each lookup a current-thread tokio runtime
+/// of its own, on a thread of its own when called within tokio, so that it can be called from a
+/// task. It still blocks its caller until the lookup completes: prefer [`AsyncToSocketAddrs`] in
+/// async code.
 #[derive(Debug, Clone)]
 pub struct HickoryToSocketAddrs<T: IntoName + Send + 'static> {
     host: T,
@@ -161,13 +173,14 @@ impl<T: IntoName + Clone + Send + 'static> ToSocketAddrs for HickoryToSocketAddr
     type Iter = SocketAddrsFromIpAddrs<vec::IntoIter<IpAddr>>;
 
     fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
-        // Wherever it runs below, `lookup` is off tokio, where `block_on_tokio` builds a runtime
-        // which dies with this call, so the resolver has to die with it: caching one whose
-        // name-server connections are registered on a driver that is gone leaves every later
-        // lookup, from anywhere, talking to a corpse.
+        // Wherever it runs below, `lookup` is off tokio and builds a runtime which dies with this
+        // call, so the resolver has to die with it: caching one whose name-server connections are
+        // registered on a driver that is gone leaves every later lookup, from anywhere, talking to
+        // a corpse.
         let this = self.clone();
-        let lookup =
-            move || util::block_on_tokio(async move { this.lookup_with(&new_resolver()?).await });
+        let lookup = move || {
+            block_on_lookup_runtime(async move { this.lookup_with(&new_resolver()?).await })
+        };
         let ips = if util::inside_tokio() {
             // `Handle::block_on` panics on a thread which is driving tasks, and anywhere else it
             // depends on the caller's runtime being driven in the meantime. A thread of its own
@@ -203,23 +216,30 @@ mod tests {
     use super::*;
     use hickory_resolver::proto::{ProtoError, rr::Name};
     use std::{sync::Arc, thread::ThreadId};
+    use tokio::runtime::{Handle, RuntimeFlavor};
 
     /// A host which resolves without a query, the way an IP literal does, whatever the system's
-    /// resolver configuration says, and which records the thread the resolver ran on.
+    /// resolver configuration says, and which records the thread the resolver ran on and the
+    /// flavour of the runtime driving it.
     #[derive(Clone, Default)]
-    struct Literal(Arc<OnceLock<ThreadId>>);
+    struct Literal(Arc<OnceLock<(ThreadId, RuntimeFlavor)>>);
 
     impl Literal {
         const ADDR: [u8; 4] = [127, 0, 0, 1];
 
         fn resolved_on(&self) -> Option<ThreadId> {
-            self.0.get().copied()
+            self.0.get().map(|(thread, _)| *thread)
+        }
+
+        fn resolved_by(&self) -> Option<&RuntimeFlavor> {
+            self.0.get().map(|(_, flavor)| flavor)
         }
     }
 
     impl IntoName for Literal {
         fn into_name(self) -> Result<Name, ProtoError> {
-            self.0.get_or_init(|| thread::current().id());
+            self.0
+                .get_or_init(|| (thread::current().id(), Handle::current().runtime_flavor()));
             Err("not a name".into())
         }
 
@@ -272,6 +292,27 @@ mod tests {
             .expect("task")
             .expect("lookup");
         assert_eq!(addrs.collect::<Vec<_>>(), expected);
+    }
+
+    // The runtime a blocking lookup builds serves that one lookup, driven by the thread waiting
+    // for it, wherever the call was made from.
+    #[test]
+    fn blocking_lookup_runs_on_a_current_thread_runtime() {
+        let host = Literal::default();
+        ToSocketAddrs::to_socket_addrs(&HickoryToSocketAddrs::new(host.clone(), 80))
+            .expect("lookup");
+        assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::CurrentThread));
+
+        let host = Literal::default();
+        let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime
+            .block_on(
+                runtime.spawn(async move { ToSocketAddrs::to_socket_addrs(&addrs).map(drop) }),
+            )
+            .expect("task")
+            .expect("lookup");
+        assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::CurrentThread));
     }
 
     #[test]

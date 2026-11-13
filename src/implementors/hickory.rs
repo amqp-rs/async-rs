@@ -164,21 +164,43 @@ fn lookup_runtime_in(slot: &mut Option<(u32, Runtime)>, process: u32) -> io::Res
 /// of its own, on a thread of its own when called within tokio, so that it can be called from a
 /// task. It still blocks its caller until the lookup completes: prefer [`AsyncToSocketAddrs`] in
 /// async code.
+///
+/// A numeric host resolves to its address without a lookup, and so does a socket address, parsed
+/// with [`FromStr`] or converted with [`From<SocketAddr>`], which resolves to itself. That keeps
+/// the numeric scope id of an IPv6 address such as `[fe80::1%3]:5672`, but only through
+/// [`AsyncToSocketAddrs`]: the blocking implementation has no way to return one and refuses such
+/// an address.
 #[derive(Debug, Clone)]
 pub struct HickoryToSocketAddrs<T: IntoName + Send + 'static> {
     host: T,
     port: u16,
+    /// The socket address this stands for, when it was built from one.
+    literal: Option<SocketAddr>,
 }
 
 impl<H: IntoName + Send + 'static> HickoryToSocketAddrs<H> {
     /// Create a `HickoryToSocketAddrs` from split host and port components.
     ///
-    /// The host is passed to the resolver as given. An IP literal resolves without a query, but
+    /// A hostname is passed to the resolver as given. An IP literal resolves without one, but
     /// only in the form `IpAddr` itself parses, so hand over `::1` rather than `[::1]` — the
     /// bracketed form is a socket-address spelling and would go out as a hostname. Parsing a
     /// whole `host:port` string with [`FromStr`] unwraps the brackets for you.
+    ///
+    /// A host and a port have nowhere to keep an IPv6 scope id: parse the whole socket address or
+    /// convert a [`SocketAddr`] instead.
     pub fn new(host: H, port: u16) -> Self {
-        Self { host, port }
+        Self {
+            host,
+            port,
+            literal: None,
+        }
+    }
+
+    /// The address this resolves to without a lookup: the socket address it was built from, or
+    /// a numeric host with the port.
+    fn literal_addr(&self) -> Option<SocketAddr> {
+        self.literal
+            .or_else(|| self.host.to_ip().map(|ip| SocketAddr::new(ip, self.port)))
     }
 
     /// Look the host up on the runtime first polling this, or off tokio on the one the lookups
@@ -212,6 +234,20 @@ impl<H: IntoName + Send + 'static> HickoryToSocketAddrs<H> {
     }
 }
 
+impl From<SocketAddr> for HickoryToSocketAddrs<String> {
+    /// Wrap an address which needs no lookup: it resolves to itself.
+    ///
+    /// The address is kept whole, with the scope id of an IPv6 one, which only the
+    /// [`AsyncToSocketAddrs`] implementation can give back.
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            literal: Some(addr),
+        }
+    }
+}
+
 impl FromStr for HickoryToSocketAddrs<String> {
     type Err = io::Error;
 
@@ -220,18 +256,12 @@ impl FromStr for HickoryToSocketAddrs<String> {
             io::Error::new(io::ErrorKind::InvalidInput, msg)
         }
 
-        // hickory shortcuts a host which parses as an IP address and answers without a query, but
-        // only if we hand it the bare address, so let std unwrap the brackets an IPv6 literal
-        // comes in. Brackets are reserved for that spelling, so anything else in them is malformed
-        // rather than a hostname we should quietly go and resolve.
+        // A socket address needs no lookup, and std parses every spelling of one, brackets and
+        // numeric IPv6 scope id included. Keep it whole: the scope id does not survive the trip
+        // through a host and a port. Brackets are reserved for that spelling, so anything else in
+        // them is malformed rather than a hostname we should quietly go and resolve.
         if let Ok(addr) = s.parse::<SocketAddr>() {
-            // A numeric zone id survives `SocketAddr` but not the trip back out through `IpAddr`,
-            // and there is nowhere to put one in a host and a port anyway. Dropping it silently
-            // would connect to a link-local address over whichever interface the kernel picks.
-            if matches!(addr, SocketAddr::V6(addr) if addr.scope_id() != 0) {
-                return Err(invalid("IPv6 scope ids are not supported"));
-            }
-            return Ok(Self::new(addr.ip().to_string(), addr.port()));
+            return Ok(Self::from(addr));
         }
         if s.starts_with('[') {
             return Err(invalid("bracketed host is not an IP address"));
@@ -256,10 +286,28 @@ impl FromStr for HickoryToSocketAddrs<String> {
     }
 }
 
+/// Blocking resolution, which cannot return an IPv6 scope id or flow label.
+///
+/// [`Iter`](ToSocketAddrs::Iter) builds each address from an [`IpAddr`] and the port, so a socket
+/// address which carries more than that is refused with an
+/// [`InvalidInput`](io::ErrorKind::InvalidInput) error, rather than resolved to an address which
+/// would connect over whichever interface the system picks. Use [`AsyncToSocketAddrs`] for those.
 impl<T: IntoName + Clone + Send + 'static> ToSocketAddrs for HickoryToSocketAddrs<T> {
     type Iter = SocketAddrsFromIpAddrs<vec::IntoIter<IpAddr>>;
 
     fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
+        if let Some(addr) = self.literal_addr() {
+            if SocketAddr::new(addr.ip(), addr.port()) != addr {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "IPv6 scope ids and flow labels are not supported by blocking lookups",
+                ));
+            }
+            return Ok(SocketAddrsFromIpAddrs(
+                vec![addr.ip()].into_iter(),
+                addr.port(),
+            ));
+        }
         // Wherever it runs below, `lookup` is off tokio and builds a runtime which dies with this
         // call, as does the resolver.
         let this = self.clone();
@@ -292,7 +340,14 @@ impl<T: IntoName + Send + 'static> AsyncToSocketAddrs for HickoryToSocketAddrs<T
     ) -> impl Future<Output = io::Result<impl Iterator<Item = SocketAddr> + Send + 'static>>
     + Send
     + 'static {
-        self.lookup()
+        async move {
+            // Either arm fills one half of the same iterator type.
+            let (literal, resolved) = match self.literal_addr() {
+                Some(addr) => (Some(addr), None),
+                None => (None, Some(self.lookup().await?)),
+            };
+            Ok(literal.into_iter().chain(resolved.into_iter().flatten()))
+        }
     }
 }
 
@@ -303,14 +358,14 @@ mod tests {
     use std::thread::ThreadId;
     use tokio::runtime::RuntimeFlavor;
 
-    /// A host which resolves without a query, the way an IP literal does, whatever the system's
-    /// resolver configuration says, and which records the thread the resolver ran on, and the
-    /// flavour and the number of workers of the runtime it ran within.
+    /// A host which fails inside the resolver, before any query, once it has recorded the thread
+    /// the resolver ran on, and the flavour and the number of workers of the runtime it ran
+    /// within.
     #[derive(Clone, Default)]
-    struct Literal(Arc<OnceLock<(ThreadId, RuntimeFlavor, usize)>>);
+    struct LookupContext(Arc<OnceLock<(ThreadId, RuntimeFlavor, usize)>>);
 
-    impl Literal {
-        const ADDR: [u8; 4] = [127, 0, 0, 1];
+    impl LookupContext {
+        const ERROR: &str = "lookup context probe";
 
         fn resolved_on(&self) -> Option<ThreadId> {
             self.0.get().map(|(thread, ..)| *thread)
@@ -323,9 +378,16 @@ mod tests {
         fn workers(&self) -> Option<usize> {
             self.0.get().map(|(.., workers)| *workers)
         }
+
+        /// Check that a lookup of this host got as far as the resolver.
+        fn assert_asked<T>(&self, lookup: io::Result<T>) {
+            let error = lookup.err().expect("the probe resolved");
+            assert!(error.to_string().contains(Self::ERROR), "{error}");
+            assert!(self.0.get().is_some(), "the resolver was not asked");
+        }
     }
 
-    impl IntoName for Literal {
+    impl IntoName for LookupContext {
         fn into_name(self) -> Result<Name, ProtoError> {
             self.0.get_or_init(|| {
                 let runtime = Handle::current();
@@ -335,7 +397,29 @@ mod tests {
                     runtime.metrics().num_workers(),
                 )
             });
-            Err("not a name".into())
+            Err(Self::ERROR.into())
+        }
+
+        fn to_ip(&self) -> Option<IpAddr> {
+            None
+        }
+    }
+
+    /// A numeric host, which must never reach a resolver.
+    #[derive(Clone)]
+    struct Numeric;
+
+    impl Numeric {
+        const ADDR: [u8; 4] = [127, 0, 0, 1];
+    }
+
+    fn numeric_host_reached_the_resolver() -> ! {
+        panic!("a numeric host was handed to the resolver");
+    }
+
+    impl IntoName for Numeric {
+        fn into_name(self) -> Result<Name, ProtoError> {
+            numeric_host_reached_the_resolver()
         }
 
         fn to_ip(&self) -> Option<IpAddr> {
@@ -349,9 +433,9 @@ mod tests {
     fn blocking_lookup_from_a_tokio_task_runs_on_another_thread() {
         for mut builder in [Builder::new_multi_thread(), Builder::new_current_thread()] {
             let runtime = builder.enable_all().build().expect("runtime");
-            let host = Literal::default();
+            let host = LookupContext::default();
             let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
-            let (task_thread, addrs) = runtime
+            let (task_thread, lookup) = runtime
                 .block_on(runtime.spawn(async move {
                     (
                         thread::current().id(),
@@ -359,51 +443,40 @@ mod tests {
                     )
                 }))
                 .expect("task");
-            assert_eq!(
-                addrs.expect("lookup").collect::<Vec<_>>(),
-                [SocketAddr::from((Literal::ADDR, 80))]
-            );
-            let resolved_on = host.resolved_on().expect("the resolver was not asked");
-            assert_ne!(resolved_on, task_thread);
+            host.assert_asked(lookup);
+            assert_ne!(host.resolved_on(), Some(task_thread));
         }
     }
 
-    // The callers which are free to block: a plain thread, and one of tokio's blocking threads,
-    // which is where `Runtime::to_socket_addrs` resolves.
+    // One of tokio's blocking threads, which is where `Runtime::to_socket_addrs` resolves, is free
+    // to block, like a plain thread.
     #[test]
     fn blocking_lookup_from_a_thread_free_to_block() {
-        let host = HickoryToSocketAddrs::new(Literal::default(), 80);
-        let expected = [SocketAddr::from((Literal::ADDR, 80))];
-
-        let addrs = ToSocketAddrs::to_socket_addrs(&host).expect("lookup");
-        assert_eq!(addrs.collect::<Vec<_>>(), expected);
-
+        let host = LookupContext::default();
+        let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
         let runtime = Runtime::new().expect("runtime");
-        let addrs = runtime
-            .block_on(runtime.spawn_blocking(move || ToSocketAddrs::to_socket_addrs(&host)))
-            .expect("task")
-            .expect("lookup");
-        assert_eq!(addrs.collect::<Vec<_>>(), expected);
+        let lookup = runtime
+            .block_on(runtime.spawn_blocking(move || ToSocketAddrs::to_socket_addrs(&addrs)))
+            .expect("task");
+        host.assert_asked(lookup);
     }
 
     // The runtime a blocking lookup builds serves that one lookup, driven by the thread waiting
     // for it, wherever the call was made from.
     #[test]
     fn blocking_lookup_runs_on_a_current_thread_runtime() {
-        let host = Literal::default();
-        ToSocketAddrs::to_socket_addrs(&HickoryToSocketAddrs::new(host.clone(), 80))
-            .expect("lookup");
+        let host = LookupContext::default();
+        let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
+        host.assert_asked(ToSocketAddrs::to_socket_addrs(&addrs));
         assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::CurrentThread));
 
-        let host = Literal::default();
+        let host = LookupContext::default();
         let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
         let runtime = Runtime::new().expect("runtime");
-        runtime
-            .block_on(
-                runtime.spawn(async move { ToSocketAddrs::to_socket_addrs(&addrs).map(drop) }),
-            )
-            .expect("task")
-            .expect("lookup");
+        let lookup = runtime
+            .block_on(runtime.spawn(async move { ToSocketAddrs::to_socket_addrs(&addrs) }))
+            .expect("task");
+        host.assert_asked(lookup);
         assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::CurrentThread));
     }
 
@@ -412,25 +485,20 @@ mod tests {
     // would drive it, and no more than one.
     #[test]
     fn async_lookup_resolves_within_and_outside_tokio() {
-        let expected = [SocketAddr::from((Literal::ADDR, 80))];
-
-        let host = Literal::default();
+        let host = LookupContext::default();
         let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime");
-        let addrs = runtime
-            .block_on(AsyncToSocketAddrs::to_socket_addrs(addrs))
-            .expect("lookup");
-        assert_eq!(addrs.collect::<Vec<_>>(), expected);
+        host.assert_asked(runtime.block_on(AsyncToSocketAddrs::to_socket_addrs(addrs)));
         assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::CurrentThread));
 
-        let host = Literal::default();
+        let host = LookupContext::default();
         let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
-        let addrs = util::simple_block_on(AsyncToSocketAddrs::to_socket_addrs(addrs))
-            .expect("lookup outside tokio");
-        assert_eq!(addrs.collect::<Vec<_>>(), expected);
+        host.assert_asked(util::simple_block_on(AsyncToSocketAddrs::to_socket_addrs(
+            addrs,
+        )));
         assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::MultiThread));
         assert_eq!(host.workers(), Some(1));
     }
@@ -441,10 +509,8 @@ mod tests {
     fn foreign_executor_resolves_through_a_tokio_reactor() {
         use crate::traits::Reactor;
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("local address").port();
-        let host = Literal::default();
-        let addrs = HickoryToSocketAddrs::new(host.clone(), port);
+        let host = LookupContext::default();
+        let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -452,14 +518,24 @@ mod tests {
             .expect("runtime");
         let reactor = crate::Tokio::default().with_runtime(runtime);
 
-        // The stream is registered on the reactor's runtime, which has to outlive it.
-        let (stream, _reactor) = util::test::with_timeout(move || {
-            let stream = util::simple_block_on(reactor.tcp_connect(addrs)).expect("connect");
-            (stream, reactor)
+        let connect = util::test::with_timeout(move || {
+            util::simple_block_on(reactor.tcp_connect(addrs)).map(drop)
         });
-        listener.accept().expect("accept");
-        drop(stream);
+        host.assert_asked(connect);
         assert_eq!(host.workers(), Some(1));
+    }
+
+    // A numeric host needs neither a resolver nor a runtime, on either path.
+    #[test]
+    fn numeric_host_resolves_without_a_lookup() {
+        let expected = [SocketAddr::from((Numeric::ADDR, 80))];
+        let host = HickoryToSocketAddrs::new(Numeric, 80);
+
+        let addrs = ToSocketAddrs::to_socket_addrs(&host).expect("blocking lookup");
+        assert_eq!(addrs.collect::<Vec<_>>(), expected);
+        let addrs =
+            util::simple_block_on(AsyncToSocketAddrs::to_socket_addrs(host)).expect("async lookup");
+        assert_eq!(addrs.collect::<Vec<_>>(), expected);
     }
 
     // A lookup first polled within tokio keeps that runtime: hickory panics when what it started
@@ -543,12 +619,45 @@ mod tests {
 
     #[test]
     fn from_str_keeps_ip_literals_parseable_as_ip() {
-        // hickory only shortcuts these if IpAddr::from_str accepts what we hand it, which it does
-        // not do for the bracketed form.
+        // The host of a socket address is its bare IP address, in the spelling IpAddr::from_str
+        // accepts, without the brackets of the socket-address form.
         for (input, host) in [("127.0.0.1:80", "127.0.0.1"), ("[::1]:80", "::1")] {
             let (parsed, port) = parse(input);
             assert_eq!((parsed.as_str(), port), (host, 80));
             assert!(parsed.parse::<IpAddr>().is_ok(), "{input}");
+        }
+    }
+
+    // A socket address resolves to itself, IPv6 scope id included, however it was handed over.
+    // The blocking implementation cannot return a scope id, and says so rather than dropping it.
+    #[test]
+    fn socket_addresses_resolve_to_themselves() {
+        let resolve = |addrs: HickoryToSocketAddrs<String>| {
+            util::simple_block_on(AsyncToSocketAddrs::to_socket_addrs(addrs))
+                .expect("lookup")
+                .collect::<Vec<_>>()
+        };
+
+        for input in ["127.0.0.1:80", "[::1]:80"] {
+            let addr: SocketAddr = input.parse().expect("address");
+            let parsed: HickoryToSocketAddrs<String> = input.parse().expect("parse");
+            for addrs in [parsed, addr.into()] {
+                let blocking = ToSocketAddrs::to_socket_addrs(&addrs).expect("blocking lookup");
+                assert_eq!(blocking.collect::<Vec<_>>(), [addr], "{input}");
+                assert_eq!(resolve(addrs), [addr], "{input}");
+            }
+        }
+
+        let input = "[fe80::1%3]:80";
+        let addr: SocketAddr = input.parse().expect("address");
+        assert!(matches!(addr, SocketAddr::V6(addr) if addr.scope_id() == 3));
+        let parsed: HickoryToSocketAddrs<String> = input.parse().expect("parse");
+        for addrs in [parsed, addr.into()] {
+            let err = ToSocketAddrs::to_socket_addrs(&addrs)
+                .expect_err("blocking lookup of a scoped address");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("scope id"), "{err}");
+            assert_eq!(resolve(addrs), [addr]);
         }
     }
 
@@ -564,12 +673,9 @@ mod tests {
             // Brackets are the IP-literal spelling, so a hostname in them is malformed. Unwrapping
             // it would resolve a host the caller never asked for.
             "[example.com]:80",
-            // A zone id does not survive `IpAddr::from_str`, so this would go out as a query for a
-            // bogus name rather than shortcut. Both spellings, because std draws the line between
-            // them and we do not: it rejects the named form outright, but parses the numeric one
-            // and then loses the zone on the way back out to a string.
+            // std's `SocketAddr` parser only takes a numeric scope id, so the named form is not
+            // an address, and in brackets it cannot be a hostname either.
             "[fe80::1%eth0]:80",
-            "[fe80::1%1]:80",
             // The empty host is the DNS root, not a hostname anybody meant to look up.
             ":80",
             // Half-bracketed input used to leak through as host `[::1`.

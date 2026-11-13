@@ -49,7 +49,11 @@ read them, and reused by every later one, so edits made to them afterwards are n
 An async lookup uses the Tokio runtime that first polls it. Where there is none, under another
 executor for instance, or for the resolution step of `tcp_connect` on a Tokio reactor that
 another executor drives, the lookup runs on a single-worker Tokio runtime which the first such
-lookup builds and every later one shares, for as long as the process lives.
+lookup builds and every later one shares, for as long as the process lives. Numeric hosts and
+socket addresses skip the lookup altogether, the latter whether parsed from a string or converted
+from a `SocketAddr`. On the async path that preserves a numeric IPv6 scope id
+(`[fe80::1%3]:5672`); the blocking `std::net::ToSocketAddrs` path has no way to carry one and
+refuses such an address, and the parser does not accept named scopes (`%eth0`).
 
 `util::timeout(&reactor, duration, future)` bounds any future with a reactor sleep, without
 spawning. It resolves to `io::Result<Output>`, where an elapsed deadline is a `TimedOut` error and

@@ -43,6 +43,11 @@
 //! Tokio, a lookup runs on a Tokio runtime with one worker thread, which the first such lookup
 //! builds and every later one shares, for as long as the process lives; that is also where the
 //! resolution step of `tcp_connect` on a Tokio reactor driven by another executor runs.
+//! A numeric host resolves without a lookup, and so does a socket address, parsed from a string
+//! or converted from a `SocketAddr`, which resolves to itself and so keeps a numeric IPv6 scope
+//! id such as `[fe80::1%3]:5672` on the async path. The blocking `std::net::ToSocketAddrs`
+//! implementation cannot return a scope id and rejects such an address; a named scope such as
+//! `%eth0` does not parse.
 //!
 //! [`util::timeout`] bounds a future with a reactor sleep and reports an elapsed deadline as an
 //! `io::ErrorKind::TimedOut` error around the future's unchanged output; [`util::race`] is the

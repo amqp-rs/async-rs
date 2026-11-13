@@ -24,7 +24,7 @@ bounds to remain runtime-agnostic.
 | `smol` | smol executor |
 | `async-global-executor` | Executor; combine with `async-io` for `AGERuntime` |
 | `async-io` | async-io reactor (required by `smol`) |
-| `hickory-dns` | Hickory DNS resolver (tokio only) |
+| `hickory-dns` | Hickory DNS resolver (its lookups run on Tokio) |
 
 `NoopRuntime` is always available without a feature flag.
 
@@ -46,6 +46,10 @@ gets a fresh one, discarded with its name-server connections and its cache as so
 is in: they belong to the Tokio runtime that ran the lookup, which may be gone by the next one.
 The system resolver configuration and the hosts file are read once, by the first lookup that can
 read them, and reused by every later one, so edits made to them afterwards are not seen.
+An async lookup uses the Tokio runtime that first polls it. Where there is none, under another
+executor for instance, or for the resolution step of `tcp_connect` on a Tokio reactor that
+another executor drives, the lookup runs on a single-worker Tokio runtime which the first such
+lookup builds and every later one shares, for as long as the process lives.
 
 `util::timeout(&reactor, duration, future)` bounds any future with a reactor sleep, without
 spawning. It resolves to `io::Result<Output>`, where an elapsed deadline is a `TimedOut` error and

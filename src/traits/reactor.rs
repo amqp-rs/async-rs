@@ -104,8 +104,8 @@ pub trait Reactor {
     /// Tokio runtime, a connection attempt fails on its first poll, before any timer is needed,
     /// so the error is the one [`tcp_connect`](Self::tcp_connect) reports as long as resolution
     /// completes on its first poll, as it does for socket addresses. A resolution that is still
-    /// pending after its first poll needs a timer if `total` is set, and the Tokio reactor's
-    /// [`sleep`](Self::sleep) panics without a runtime.
+    /// pending after its first poll, such as a DNS lookup, needs a timer if `total` is set, and
+    /// the Tokio reactor's [`sleep`](Self::sleep) panics without a runtime.
     ///
     /// The noop reactor completes sleeps immediately, so with a limit set, a resolution that is
     /// not ready on its first poll times out at once.

@@ -315,14 +315,14 @@ impl Reactor for Tokio {
 ///
 /// Only the handle is kept so a pending connection does not extend the owned runtime's lifetime
 /// after the caller drops the kit. Polling it after shutdown may then fail to connect.
-struct InTokioContext<F: Future> {
+pub(super) struct InTokioContext<F: Future> {
     handle: Option<Handle>,
     // Boxed to get a stable address without hand-rolling a pin projection, as util::join does.
     fut: Pin<Box<F>>,
 }
 
 impl<F: Future> InTokioContext<F> {
-    fn new(handle: Option<Handle>, fut: F) -> Self {
+    pub(super) fn new(handle: Option<Handle>, fut: F) -> Self {
         Self {
             handle,
             fut: Box::pin(fut),

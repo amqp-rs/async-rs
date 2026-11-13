@@ -1,3 +1,4 @@
+use super::tokio::InTokioContext;
 use crate::{
     traits::AsyncToSocketAddrs,
     util::{self, SocketAddrsFromIpAddrs},
@@ -11,9 +12,13 @@ use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     panic,
     str::FromStr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     thread, vec,
 };
+use tokio::runtime::{Builder, Handle, Runtime};
+
+/// The name of the threads which only exist to serve a lookup.
+const LOOKUP_THREAD: &str = "async-rs-hickory-lookup";
 
 /// Build a resolver, which binds to the tokio runtime it is used from as it opens connections.
 ///
@@ -102,10 +107,45 @@ fn resolver_builder() -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
 /// Only the calling thread waits on it, so that thread drives it: a multi-thread runtime would
 /// start a pool of workers for a single lookup.
 fn block_on_lookup_runtime<T>(lookup: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    tokio::runtime::Builder::new_current_thread()
+    Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(lookup)
+}
+
+/// The handle of the runtime which drives the async lookups polled outside tokio.
+///
+/// Whoever polls such a lookup cannot drive a current-thread runtime, so this one has a worker of
+/// its own, and a single one: lookups have no use for a pool. The first lookup which needs it
+/// builds it, and every later one shares it. It is never shut down, so its worker thread lives as
+/// long as the process. A build which fails is not kept: the next lookup tries again.
+fn lookup_runtime() -> io::Result<Handle> {
+    static RUNTIME: Mutex<Option<(u32, Runtime)>> = Mutex::new(None);
+    let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+    lookup_runtime_in(&mut runtime, std::process::id())
+}
+
+/// [`lookup_runtime`], kept in `slot` for `process`.
+///
+/// A process forked from one which built the runtime finds it in `slot` without its worker
+/// thread, which stayed in the parent, so it builds its own and leaves the parent's alone.
+fn lookup_runtime_in(slot: &mut Option<(u32, Runtime)>, process: u32) -> io::Result<Handle> {
+    if let Some((owner, runtime)) = slot.as_ref()
+        && *owner == process
+    {
+        return Ok(runtime.handle().clone());
+    }
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name(LOOKUP_THREAD)
+        .enable_all()
+        .build()?;
+    let handle = runtime.handle().clone();
+    if let Some((_, inherited)) = slot.replace((process, runtime)) {
+        // Shutting it down would wait for a worker thread which does not exist here.
+        std::mem::forget(inherited);
+    }
+    Ok(handle)
 }
 
 /// Perform async DNS resolution using hickory-dns
@@ -114,6 +154,11 @@ fn block_on_lookup_runtime<T>(lookup: impl Future<Output = io::Result<T>>) -> io
 /// neither connections nor cached answers are carried from one lookup to the next. The system
 /// configuration and the hosts file are read once, by the first lookup which can read them, and
 /// reused by every later one: edits made to them after that are not seen.
+///
+/// The [`AsyncToSocketAddrs`] implementation runs on the tokio runtime which first polls it, and
+/// stays on it wherever it is polled from afterwards. First polled outside of tokio, by another
+/// executor for instance, it runs on a tokio runtime with a single worker thread, which the first
+/// such lookup builds and every later one shares, and which lives as long as the process.
 ///
 /// The blocking [`ToSocketAddrs`] implementation gives each lookup a current-thread tokio runtime
 /// of its own, on a thread of its own when called within tokio, so that it can be called from a
@@ -136,13 +181,24 @@ impl<H: IntoName + Send + 'static> HickoryToSocketAddrs<H> {
         Self { host, port }
     }
 
+    /// Look the host up on the runtime first polling this, or off tokio on the one the lookups
+    /// made there share.
+    ///
+    /// Either way the lookup keeps the handle of that runtime and is polled within it from then
+    /// on: hickory panics when a lookup it started within a runtime is polled outside of one.
     async fn lookup(self) -> io::Result<impl Iterator<Item = SocketAddr> + Send + 'static> {
-        if !util::inside_tokio() {
-            return Err(io::Error::other(
-                "hickory-dns is only supported in a tokio context",
-            ));
-        }
+        // Within tokio, the context keeps the handle of this first poll.
+        let handle = if util::inside_tokio() {
+            None
+        } else {
+            Some(lookup_runtime()?)
+        };
+        InTokioContext::new(handle, self.lookup_within_tokio()).await
+    }
 
+    async fn lookup_within_tokio(
+        self,
+    ) -> io::Result<impl Iterator<Item = SocketAddr> + Send + 'static> {
         let port = self.port;
         let ips = self.lookup_with(&new_resolver()?).await?;
         Ok(SocketAddrsFromIpAddrs(ips.into_iter(), port))
@@ -215,7 +271,7 @@ impl<T: IntoName + Clone + Send + 'static> ToSocketAddrs for HickoryToSocketAddr
             // depends on the caller's runtime being driven in the meantime. A thread of its own
             // has no runtime to borrow, so the lookup builds one there, as it does off tokio.
             thread::Builder::new()
-                .name("async-rs-hickory-lookup".into())
+                .name(LOOKUP_THREAD.into())
                 .spawn(lookup)?
                 .join()
                 .unwrap_or_else(|payload| panic::resume_unwind(payload))
@@ -245,30 +301,40 @@ mod tests {
     use super::*;
     use hickory_resolver::proto::{ProtoError, rr::Name};
     use std::thread::ThreadId;
-    use tokio::runtime::{Handle, RuntimeFlavor};
+    use tokio::runtime::RuntimeFlavor;
 
     /// A host which resolves without a query, the way an IP literal does, whatever the system's
-    /// resolver configuration says, and which records the thread the resolver ran on and the
-    /// flavour of the runtime driving it.
+    /// resolver configuration says, and which records the thread the resolver ran on, and the
+    /// flavour and the number of workers of the runtime it ran within.
     #[derive(Clone, Default)]
-    struct Literal(Arc<OnceLock<(ThreadId, RuntimeFlavor)>>);
+    struct Literal(Arc<OnceLock<(ThreadId, RuntimeFlavor, usize)>>);
 
     impl Literal {
         const ADDR: [u8; 4] = [127, 0, 0, 1];
 
         fn resolved_on(&self) -> Option<ThreadId> {
-            self.0.get().map(|(thread, _)| *thread)
+            self.0.get().map(|(thread, ..)| *thread)
         }
 
         fn resolved_by(&self) -> Option<&RuntimeFlavor> {
-            self.0.get().map(|(_, flavor)| flavor)
+            self.0.get().map(|(_, flavor, _)| flavor)
+        }
+
+        fn workers(&self) -> Option<usize> {
+            self.0.get().map(|(.., workers)| *workers)
         }
     }
 
     impl IntoName for Literal {
         fn into_name(self) -> Result<Name, ProtoError> {
-            self.0
-                .get_or_init(|| (thread::current().id(), Handle::current().runtime_flavor()));
+            self.0.get_or_init(|| {
+                let runtime = Handle::current();
+                (
+                    thread::current().id(),
+                    runtime.runtime_flavor(),
+                    runtime.metrics().num_workers(),
+                )
+            });
             Err("not a name".into())
         }
 
@@ -281,10 +347,7 @@ mod tests {
     // a task has to run somewhere else, whichever flavour its runtime is.
     #[test]
     fn blocking_lookup_from_a_tokio_task_runs_on_another_thread() {
-        for mut builder in [
-            tokio::runtime::Builder::new_multi_thread(),
-            tokio::runtime::Builder::new_current_thread(),
-        ] {
+        for mut builder in [Builder::new_multi_thread(), Builder::new_current_thread()] {
             let runtime = builder.enable_all().build().expect("runtime");
             let host = Literal::default();
             let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
@@ -315,7 +378,7 @@ mod tests {
         let addrs = ToSocketAddrs::to_socket_addrs(&host).expect("lookup");
         assert_eq!(addrs.collect::<Vec<_>>(), expected);
 
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let runtime = Runtime::new().expect("runtime");
         let addrs = runtime
             .block_on(runtime.spawn_blocking(move || ToSocketAddrs::to_socket_addrs(&host)))
             .expect("task")
@@ -334,7 +397,7 @@ mod tests {
 
         let host = Literal::default();
         let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let runtime = Runtime::new().expect("runtime");
         runtime
             .block_on(
                 runtime.spawn(async move { ToSocketAddrs::to_socket_addrs(&addrs).map(drop) }),
@@ -344,23 +407,128 @@ mod tests {
         assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::CurrentThread));
     }
 
+    // Within tokio the lookup runs on the runtime polling it, told apart here by its flavour.
+    // Anywhere else it builds one for itself, which has a worker of its own, since nobody else
+    // would drive it, and no more than one.
     #[test]
-    fn async_lookup_resolves_within_tokio_only() {
-        let host = HickoryToSocketAddrs::new(Literal::default(), 80);
+    fn async_lookup_resolves_within_and_outside_tokio() {
+        let expected = [SocketAddr::from((Literal::ADDR, 80))];
 
-        let err = util::simple_block_on(AsyncToSocketAddrs::to_socket_addrs(host.clone()))
-            .err()
-            .expect("resolved without a tokio context");
-        assert!(err.to_string().contains("tokio context"), "{err}");
-
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let host = Literal::default();
+        let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
         let addrs = runtime
-            .block_on(AsyncToSocketAddrs::to_socket_addrs(host))
+            .block_on(AsyncToSocketAddrs::to_socket_addrs(addrs))
             .expect("lookup");
+        assert_eq!(addrs.collect::<Vec<_>>(), expected);
+        assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::CurrentThread));
+
+        let host = Literal::default();
+        let addrs = HickoryToSocketAddrs::new(host.clone(), 80);
+        let addrs = util::simple_block_on(AsyncToSocketAddrs::to_socket_addrs(addrs))
+            .expect("lookup outside tokio");
+        assert_eq!(addrs.collect::<Vec<_>>(), expected);
+        assert_eq!(host.resolved_by(), Some(&RuntimeFlavor::MultiThread));
+        assert_eq!(host.workers(), Some(1));
+    }
+
+    // A tokio reactor polled by a foreign executor carries its runtime into each connection
+    // attempt, but resolution is polled as it comes, off tokio, and builds a runtime of its own.
+    #[test]
+    fn foreign_executor_resolves_through_a_tokio_reactor() {
+        use crate::traits::Reactor;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local address").port();
+        let host = Literal::default();
+        let addrs = HickoryToSocketAddrs::new(host.clone(), port);
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let reactor = crate::Tokio::default().with_runtime(runtime);
+
+        // The stream is registered on the reactor's runtime, which has to outlive it.
+        let (stream, _reactor) = util::test::with_timeout(move || {
+            let stream = util::simple_block_on(reactor.tcp_connect(addrs)).expect("connect");
+            (stream, reactor)
+        });
+        listener.accept().expect("accept");
+        drop(stream);
+        assert_eq!(host.workers(), Some(1));
+    }
+
+    // A lookup first polled within tokio keeps that runtime: hickory panics when what it started
+    // within a runtime is polled with none in scope. The name server of the test resolver never
+    // answers, so the lookup of a name is still pending when it is polled again.
+    #[test]
+    fn async_lookup_keeps_the_runtime_of_its_first_poll() {
+        use std::{
+            sync::mpsc,
+            task::{Context, Wake, Waker},
+            time::Duration,
+        };
+
+        struct Notify(mpsc::Sender<()>);
+
+        impl Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let (woken_tx, woken_rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Notify(woken_tx)));
+        let mut cx = Context::from_waker(&waker);
+        let addrs = HickoryToSocketAddrs::new("pending.async-rs.test.".to_owned(), 80);
+        let mut lookup = Box::pin(AsyncToSocketAddrs::to_socket_addrs(addrs));
+        let runtime = Runtime::new().expect("runtime");
+        {
+            let _enter = runtime.enter();
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+        }
+        woken_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the lookup was not woken");
+        assert!(!util::inside_tokio());
+        // Whatever the outcome, this poll must not panic.
+        let _ = lookup.as_mut().poll(&mut cx);
+    }
+
+    /// The thread which runs the tasks of the runtime behind `handle`, which has a single worker.
+    fn worker(handle: &Handle) -> ThreadId {
+        handle
+            .block_on(handle.spawn(async { thread::current().id() }))
+            .expect("task")
+    }
+
+    // The lookups polled off tokio share one runtime, which the first of them builds.
+    #[test]
+    fn lookups_outside_tokio_share_one_runtime() {
+        let runtime = lookup_runtime().expect("lookup runtime");
         assert_eq!(
-            addrs.collect::<Vec<_>>(),
-            [SocketAddr::from((Literal::ADDR, 80))]
+            worker(&runtime),
+            worker(&lookup_runtime().expect("lookup runtime"))
         );
+        let name = runtime
+            .block_on(runtime.spawn(async { thread::current().name().map(str::to_owned) }))
+            .expect("task");
+        assert_eq!(name.as_deref(), Some(LOOKUP_THREAD));
+    }
+
+    // A forked child inherits the parent's runtime without its worker thread: it builds its own.
+    #[test]
+    fn another_process_builds_its_own_lookup_runtime() {
+        let mut slot = None;
+        let parent = lookup_runtime_in(&mut slot, 1).expect("lookup runtime");
+        let again = lookup_runtime_in(&mut slot, 1).expect("lookup runtime");
+        assert_eq!(worker(&parent), worker(&again));
+        let child = lookup_runtime_in(&mut slot, 2).expect("lookup runtime");
+        assert_ne!(worker(&parent), worker(&child));
     }
 
     fn parse(s: &str) -> (String, u16) {

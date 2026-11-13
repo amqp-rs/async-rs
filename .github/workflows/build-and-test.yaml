@@ -15,22 +15,13 @@ permissions:
 
 jobs:
   build_and_test:
-    runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.rust == 'nightly' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        rust: [stable]
-        include:
-          - os: ubuntu-latest
-            rust: nightly
-          - os: ubuntu-latest
-            rust: beta
-          - os: ubuntu-latest
-            rust: msrv
-    steps:
-      - uses: amqp-rs/actions/checkout@main
-      - uses: amqp-rs/actions/build@main
-        with:
-          rust: ${{ matrix.rust }}
+    uses: amqp-rs/actions/.github/workflows/reusable-build.yml@main
+    with:
+      # The default run only covers the default feature, tokio: also test every
+      # feature together, which the tests of feature combinations need, and
+      # each other backend by itself.
+      test-runs: --all-features
+      test-features: |
+        smol
+        async-global-executor,async-io
+        hickory-dns

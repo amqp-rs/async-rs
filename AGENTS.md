@@ -65,6 +65,10 @@ Awaiting a `Task` yields its output, which leaves no room to report a failure, s
 
 `.cancel()` itself is the other exception: it returns `Option<T>`, so on all three backends a task which panicked comes back as `None`, indistinguishable from one which was simply cancelled in time. That is a gap in the trait, not a backend bug — `async-task`'s own `FallibleTask` does the same — and closing it needs the output type to have room for a failure.
 
+### Timeouts
+
+`util::race` (`src/util/timeout.rs`) polls two futures of the same output in the calling task, the first one first, and drops the loser before returning. `util::timeout` races a future against `Reactor::sleep` and wraps its output in an `io::Result` whose only error is `TimedOut`; the inner output is not flattened. The sleep is created by the call, so a Tokio reactor needs its runtime then, and the deadline counts from the call on the Tokio, smol and async-io reactors, whose sleeps count from their creation; `Reactor::sleep` does not ask that of other implementations. The future is polled before the sleep: that keeps `Noop`, whose sleeps are ready at once, usable for futures that are ready on their first poll, and makes every other future time out immediately there. The returned future captures the reactor's type but not a borrow of it.
+
 ### Key patterns
 
 - **Deref forwarding**: `Executor` and `Reactor` are auto-implemented for `Deref` targets, so `Arc<Runtime>`, `&Runtime`, etc. all work without extra boilerplate.

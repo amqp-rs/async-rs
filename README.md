@@ -36,6 +36,14 @@ method returns the runtime if another clone still owns it or it is called from a
 including a `spawn_blocking` task. Call it from an ordinary thread, not a runtime worker or an
 active async executor.
 
+`util::timeout(&reactor, duration, future)` bounds any future with a reactor sleep, without
+spawning. It resolves to `io::Result<Output>`, where an elapsed deadline is a `TimedOut` error and
+the future's own output is kept as is, so a fallible future gives a nested result. The sleep is
+created by the call, so with the Tokio, smol and async-io reactors the deadline counts from the
+call, and the future is dropped as soon as it elapses. `util::race(first, second)` is the
+underlying two-future select, which prefers `first` and drops the loser. With `Noop`, whose
+sleeps complete immediately, a future that is not ready on its first poll times out at once.
+
 ## Example
 
 ```rust

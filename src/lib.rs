@@ -35,6 +35,10 @@
 //! still owns it or it is called from a Tokio task, including a `spawn_blocking` task. Call it
 //! from an ordinary thread, not a runtime worker or an active async executor.
 //!
+//! [`util::timeout`] bounds a future with a reactor sleep and reports an elapsed deadline as an
+//! `io::ErrorKind::TimedOut` error around the future's unchanged output; [`util::race`] is the
+//! two-future select beneath it. Neither spawns, and both drop the future that lost.
+//!
 //! # Example
 //!
 //! ```rust

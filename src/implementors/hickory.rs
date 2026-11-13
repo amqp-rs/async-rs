@@ -3,29 +3,77 @@ use crate::{
     util::{self, SocketAddrsFromIpAddrs},
 };
 use hickory_resolver::{
-    ResolverBuilder, TokioResolver, lookup_ip::LookupIp, net::runtime::TokioRuntimeProvider,
-    proto::rr::IntoName,
+    Hosts, ResolverBuilder, TokioResolver, config::ResolveHosts, lookup_ip::LookupIp,
+    net::runtime::TokioRuntimeProvider, proto::rr::IntoName,
 };
 use std::{
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     panic,
     str::FromStr,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     thread, vec,
 };
 
-static RESOLVER: OnceLock<TokioResolver> = OnceLock::new();
-
 /// Build a resolver, which binds to the tokio runtime it is used from as it opens connections.
+///
+/// Every lookup builds its own and drops it once answered. A resolver keeps its name-server
+/// connections, and the tasks serving them, on the runtime which opened them, and nothing makes
+/// that runtime outlive the lookup: one kept for later lookups would be left talking to a driver
+/// that is gone as soon as its runtime is dropped.
+///
+/// What it is built from is not tied to a runtime: the system configuration and the hosts file
+/// are read by the first lookup which can read them, and every later one reuses them.
 fn new_resolver() -> io::Result<TokioResolver> {
-    resolver_builder()?.build().map_err(io::Error::other)
+    let mut builder = resolver_builder()?;
+    // The builder would read the hosts file again: hand the resolver the copy read once instead.
+    let hosts = match builder.options_mut().use_hosts_file {
+        ResolveHosts::Never => None,
+        ResolveHosts::Always | ResolveHosts::Auto => system_hosts(),
+    };
+    builder.options_mut().use_hosts_file = ResolveHosts::Never;
+    let mut resolver = builder.build().map_err(io::Error::other)?;
+    if let Some(hosts) = hosts {
+        resolver.set_hosts(hosts);
+    }
+    Ok(resolver)
+}
+
+/// Read what `read` gives once per process, the first time it succeeds: a failure is returned,
+/// and the next call reads again.
+fn read_once<T>(slot: &OnceLock<T>, read: impl FnOnce() -> io::Result<T>) -> io::Result<&T> {
+    match slot.get() {
+        Some(value) => Ok(value),
+        None => {
+            let value = read()?;
+            Ok(slot.get_or_init(|| value))
+        }
+    }
+}
+
+/// The system's hosts file, or `None` while it cannot be read, which leaves the lookup without
+/// one as the builder does.
+fn system_hosts() -> Option<Arc<Hosts>> {
+    static HOSTS: OnceLock<Arc<Hosts>> = OnceLock::new();
+    read_once(&HOSTS, || Hosts::from_system().map(Arc::new))
+        .ok()
+        .cloned()
 }
 
 /// Start a resolver from the system configuration.
 #[cfg(not(test))]
 fn resolver_builder() -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
-    TokioResolver::builder_tokio().map_err(io::Error::other)
+    use hickory_resolver::{
+        config::{ResolverConfig, ResolverOpts},
+        system_conf::read_system_conf,
+    };
+
+    static SYSTEM: OnceLock<(ResolverConfig, ResolverOpts)> = OnceLock::new();
+    let (config, options) = read_once(&SYSTEM, || read_system_conf().map_err(io::Error::other))?;
+    let mut builder =
+        TokioResolver::builder_with_config(config.clone(), TokioRuntimeProvider::default());
+    *builder.options_mut() = options.clone();
+    Ok(builder)
 }
 
 /// Start a resolver for the unit tests, which must not depend on the system configuration: it
@@ -33,20 +81,11 @@ fn resolver_builder() -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
 /// so no query leaves the machine, and a lookup which sends one stays pending.
 #[cfg(test)]
 fn resolver_builder() -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
-    use hickory_resolver::config::{
-        ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig,
-    };
-    use std::{net::UdpSocket, sync::OnceLock};
+    use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
+    use std::net::UdpSocket;
 
     static SILENT: OnceLock<UdpSocket> = OnceLock::new();
-    let silent = match SILENT.get() {
-        Some(silent) => silent,
-        None => {
-            let silent = UdpSocket::bind("127.0.0.1:0")?;
-            SILENT.get_or_init(|| silent)
-        }
-    }
-    .local_addr()?;
+    let silent = read_once(&SILENT, || UdpSocket::bind("127.0.0.1:0"))?.local_addr()?;
     let mut connection = ConnectionConfig::udp();
     connection.port = silent.port();
     let server = NameServerConfig::new(silent.ip(), true, vec![connection]);
@@ -69,20 +108,12 @@ fn block_on_lookup_runtime<T>(lookup: impl Future<Output = io::Result<T>>) -> io
         .block_on(lookup)
 }
 
-/// The shared resolver, for lookups running on a runtime the caller brought and keeps.
-///
-/// Only ever initialised from such a lookup: a resolver caches its name-server connections, so one
-/// built on a runtime which is about to go away would poison this for every later caller.
-fn get_or_init_resolver() -> io::Result<&'static TokioResolver> {
-    // FIXME: replace with RESOLVER.get_or_try_init(...) once it stabilises (rust#109737)
-    if let Some(r) = RESOLVER.get() {
-        return Ok(r);
-    }
-    let resolver = new_resolver()?;
-    Ok(RESOLVER.get_or_init(|| resolver))
-}
-
 /// Perform async DNS resolution using hickory-dns
+///
+/// Each lookup builds a resolver from the system configuration and drops it once answered, so
+/// neither connections nor cached answers are carried from one lookup to the next. The system
+/// configuration and the hosts file are read once, by the first lookup which can read them, and
+/// reused by every later one: edits made to them after that are not seen.
 ///
 /// The blocking [`ToSocketAddrs`] implementation gives each lookup a current-thread tokio runtime
 /// of its own, on a thread of its own when called within tokio, so that it can be called from a
@@ -113,7 +144,7 @@ impl<H: IntoName + Send + 'static> HickoryToSocketAddrs<H> {
         }
 
         let port = self.port;
-        let ips = self.lookup_with(get_or_init_resolver()?).await?;
+        let ips = self.lookup_with(&new_resolver()?).await?;
         Ok(SocketAddrsFromIpAddrs(ips.into_iter(), port))
     }
 
@@ -174,9 +205,7 @@ impl<T: IntoName + Clone + Send + 'static> ToSocketAddrs for HickoryToSocketAddr
 
     fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
         // Wherever it runs below, `lookup` is off tokio and builds a runtime which dies with this
-        // call, so the resolver has to die with it: caching one whose name-server connections are
-        // registered on a driver that is gone leaves every later lookup, from anywhere, talking to
-        // a corpse.
+        // call, as does the resolver.
         let this = self.clone();
         let lookup = move || {
             block_on_lookup_runtime(async move { this.lookup_with(&new_resolver()?).await })
@@ -215,7 +244,7 @@ impl<T: IntoName + Send + 'static> AsyncToSocketAddrs for HickoryToSocketAddrs<T
 mod tests {
     use super::*;
     use hickory_resolver::proto::{ProtoError, rr::Name};
-    use std::{sync::Arc, thread::ThreadId};
+    use std::thread::ThreadId;
     use tokio::runtime::{Handle, RuntimeFlavor};
 
     /// A host which resolves without a query, the way an IP literal does, whatever the system's
@@ -385,5 +414,18 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    // What is read once is kept, but not a failure: the next lookup reads again.
+    #[test]
+    fn read_once_keeps_what_it_read_but_not_a_failure() {
+        let slot = OnceLock::new();
+        let failed = read_once(&slot, || Err(io::Error::other("unreadable")));
+        assert_eq!(failed.unwrap_err().to_string(), "unreadable");
+        assert_eq!(read_once(&slot, || Ok(1)).unwrap(), &1);
+        assert_eq!(
+            read_once(&slot, || -> io::Result<i32> { panic!("read again") }).unwrap(),
+            &1
+        );
     }
 }

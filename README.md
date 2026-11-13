@@ -41,6 +41,12 @@ is shutting down, whichever kit backs the `Runtime`. No other backend has such a
 async-io and async-global-executor run on process-wide executors and a process-wide reactor that
 are never shut down.
 
+`HickoryToSocketAddrs` (feature `hickory-dns`) keeps no resolver between lookups. Each lookup
+gets a fresh one, discarded with its name-server connections and its cache as soon as the answer
+is in: they belong to the Tokio runtime that ran the lookup, which may be gone by the next one.
+The system resolver configuration and the hosts file are read once, by the first lookup that can
+read them, and reused by every later one, so edits made to them afterwards are not seen.
+
 `util::timeout(&reactor, duration, future)` bounds any future with a reactor sleep, without
 spawning. It resolves to `io::Result<Output>`, where an elapsed deadline is a `TimedOut` error and
 the future's own output is kept as is, so a fallible future gives a nested result. The sleep is

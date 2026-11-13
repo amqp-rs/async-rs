@@ -60,9 +60,10 @@ impl TokioRuntime {
     /// Tokio task, including a `spawn_blocking` task. A runtime bound only to a handle has no
     /// owned runtime to shut down and returns `Ok(())`.
     ///
-    /// Unlike dropping the last owner, this waits even if a Tokio handle was entered on a plain
-    /// thread. Call it from an ordinary thread, not from a runtime worker or an active async
-    /// executor.
+    /// Dropping the last owner never waits: wherever it happens, it starts a nonblocking
+    /// shutdown and returns. This method is the way to wait, and does so even if a Tokio handle
+    /// was entered on a plain thread. Call it from an ordinary thread, not from a runtime worker
+    /// or an active async executor.
     ///
     /// # Panics
     ///
@@ -88,12 +89,13 @@ pub struct Tokio {
     runtime: Option<Arc<OwnedRuntime>>,
 }
 
-/// Shut down the owned runtime without blocking if its last owner has entered a tokio handle.
+/// Shut down the owned runtime without blocking when its last owner is dropped, wherever that is.
 ///
-/// Tokio panics when a runtime is dropped from an async worker, which can happen when a cloned
-/// `Tokio` is moved into one of its own tasks. Keeping this guard inside the `Arc` also covers
-/// replacing an owned runtime with `with_runtime`. An entered handle alone does not mean the
-/// thread is driving async work, so this also skips waiting in a plain `Handle::enter()` scope.
+/// Tokio panics when a runtime is dropped the plain way from an async worker, which can happen
+/// when a cloned `Tokio` is moved into one of its own tasks, and anywhere else a plain drop waits
+/// for the runtime's blocking tasks for as long as they take. Keeping this guard inside the `Arc`
+/// also covers replacing an owned runtime with `with_runtime`. Waiting is what
+/// [`Tokio::shutdown_blocking`] is for.
 #[derive(Debug)]
 struct OwnedRuntime(Option<TokioRT>);
 
@@ -108,11 +110,7 @@ impl OwnedRuntime {
 impl Drop for OwnedRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take() {
-            if Handle::try_current().is_ok() {
-                runtime.shutdown_background();
-            } else {
-                drop(runtime);
-            }
+            runtime.shutdown_background();
         }
     }
 }
@@ -545,6 +543,28 @@ mod tests {
         drop(runtime);
         release_tx.send(()).unwrap();
         assert!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+
+    // Dropping the last owner starts the shutdown and returns, on a plain thread like anywhere
+    // else. The blocking task it leaves behind still runs to completion.
+    #[test]
+    fn last_owner_drop_does_not_wait_for_blocking_tasks() {
+        let runtime = Runtime::tokio().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        drop(runtime.spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            done_tx.send(()).unwrap();
+        }));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The task is only released once the drop has returned.
+        crate::util::test::with_timeout(move || drop(runtime));
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]

@@ -28,13 +28,13 @@ bounds to remain runtime-agnostic.
 
 `NoopRuntime` is always available without a feature flag.
 
-An owned Tokio runtime uses nonblocking shutdown when its final owner is dropped while a Tokio
-handle is current. This includes a plain `Handle::enter()` scope, so `spawn_blocking` work can
-continue after the drop returns. Await work that must finish before dropping the final owner. On a
-plain thread, leave the `Handle::enter()` scope first or call `shutdown_blocking()` to wait. The
-method returns the runtime if another clone still owns it or it is called from a Tokio task,
-including a `spawn_blocking` task. Call it from an ordinary thread, not a runtime worker or an
-active async executor.
+`Runtime::tokio()` owns its Tokio runtime, and letting go of the last clone never blocks: the
+runtime is shut down in the background, whichever thread the drop happens on, so its tasks are not
+waited for and a `spawn_blocking` closure may still be running afterwards. To wait for blocking
+work, await it before the last drop or call `shutdown_blocking()` from an ordinary thread. That
+call hands the runtime back instead of shutting it down while other clones remain, or when made
+from a Tokio task, `spawn_blocking` ones included, and it must not be made from a runtime worker
+or within an active async executor.
 
 `Runtime::is_runtime_shutdown_error()` recognises the error Tokio gives to I/O on a runtime that
 is shutting down, whichever kit backs the `Runtime`. No other backend has such an error: smol,

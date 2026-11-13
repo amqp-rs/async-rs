@@ -3,7 +3,8 @@ use crate::{
     util::{self, SocketAddrsFromIpAddrs},
 };
 use hickory_resolver::{
-    ResolverBuilder, TokioResolver, net::runtime::TokioRuntimeProvider, proto::rr::IntoName,
+    ResolverBuilder, TokioResolver, lookup_ip::LookupIp, net::runtime::TokioRuntimeProvider,
+    proto::rr::IntoName,
 };
 use std::{
     io,
@@ -92,30 +93,23 @@ impl<H: IntoName + Send + 'static> HickoryToSocketAddrs<H> {
         Self { host, port }
     }
 
-    async fn lookup(self) -> io::Result<SocketAddrsFromIpAddrs<vec::IntoIter<IpAddr>>> {
+    async fn lookup(self) -> io::Result<impl Iterator<Item = SocketAddr> + Send + 'static> {
         if !util::inside_tokio() {
             return Err(io::Error::other(
                 "hickory-dns is only supported in a tokio context",
             ));
         }
 
-        self.lookup_with(get_or_init_resolver()?).await
+        let port = self.port;
+        let ips = self.lookup_with(get_or_init_resolver()?).await?;
+        Ok(SocketAddrsFromIpAddrs(ips.into_iter(), port))
     }
 
-    async fn lookup_with(
-        self,
-        resolver: &TokioResolver,
-    ) -> io::Result<SocketAddrsFromIpAddrs<vec::IntoIter<IpAddr>>> {
-        Ok(SocketAddrsFromIpAddrs(
-            resolver
-                .lookup_ip(self.host)
-                .await
-                .map_err(io::Error::other)?
-                .iter()
-                .collect::<Vec<_>>() // FIXME: don't collect if we get back into_iter
-                .into_iter(),
-            self.port,
-        ))
+    async fn lookup_with(self, resolver: &TokioResolver) -> io::Result<LookupIp> {
+        resolver
+            .lookup_ip(self.host)
+            .await
+            .map_err(io::Error::other)
     }
 }
 
@@ -174,17 +168,23 @@ impl<T: IntoName + Clone + Send + 'static> ToSocketAddrs for HickoryToSocketAddr
         let this = self.clone();
         let lookup =
             move || util::block_on_tokio(async move { this.lookup_with(&new_resolver()?).await });
-        if util::inside_tokio() {
+        let ips = if util::inside_tokio() {
             // `Handle::block_on` panics on a thread which is driving tasks, and anywhere else it
             // depends on the caller's runtime being driven in the meantime. A thread of its own
             // has no runtime to borrow, so the lookup builds one there, as it does off tokio.
-            return thread::Builder::new()
+            thread::Builder::new()
                 .name("async-rs-hickory-lookup".into())
                 .spawn(lookup)?
                 .join()
-                .unwrap_or_else(|payload| panic::resume_unwind(payload));
-        }
-        lookup()
+                .unwrap_or_else(|payload| panic::resume_unwind(payload))
+        } else {
+            lookup()
+        }?;
+        // `Iter` names a `vec::IntoIter`, which only a `Vec` of the addresses can give.
+        Ok(SocketAddrsFromIpAddrs(
+            ips.iter().collect::<Vec<_>>().into_iter(),
+            self.port,
+        ))
     }
 }
 
@@ -272,6 +272,25 @@ mod tests {
             .expect("task")
             .expect("lookup");
         assert_eq!(addrs.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn async_lookup_resolves_within_tokio_only() {
+        let host = HickoryToSocketAddrs::new(Literal::default(), 80);
+
+        let err = util::simple_block_on(AsyncToSocketAddrs::to_socket_addrs(host.clone()))
+            .err()
+            .expect("resolved without a tokio context");
+        assert!(err.to_string().contains("tokio context"), "{err}");
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let addrs = runtime
+            .block_on(AsyncToSocketAddrs::to_socket_addrs(host))
+            .expect("lookup");
+        assert_eq!(
+            addrs.collect::<Vec<_>>(),
+            [SocketAddr::from((Literal::ADDR, 80))]
+        );
     }
 
     fn parse(s: &str) -> (String, u16) {

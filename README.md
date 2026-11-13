@@ -44,6 +44,17 @@ call, and the future is dropped as soon as it elapses. `util::race(first, second
 underlying two-future select, which prefers `first` and drops the loser. With `Noop`, whose
 sleeps complete immediately, a future that is not ready on its first poll times out at once.
 
+`Reactor::tcp_connect_with_timeouts(addrs, per_attempt, total)` is `tcp_connect` with an optional
+limit for each resolved address and an optional total deadline; `None` means no limit, and
+`tcp_connect` is the same call with neither. The deadline starts on the first poll and covers
+address resolution too. An attempt gets the shorter of its limit and the time left, and none starts
+once the deadline has passed, so the error is the last attempt's (`TimedOut` for one that was cut
+off), or `TimedOut` if no attempt could be made. Zero durations are rejected with `InvalidInput`.
+The limits are reactor sleeps created when polled, and only for a step that is still pending
+after its first poll, so a Tokio reactor without a runtime reports the same error as `tcp_connect`
+when given socket addresses. A resolution that is still pending after its first poll needs a sleep
+if `total` is set, which panics without a runtime.
+
 ## Example
 
 ```rust

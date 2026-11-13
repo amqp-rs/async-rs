@@ -38,6 +38,9 @@
 //! [`util::timeout`] bounds a future with a reactor sleep and reports an elapsed deadline as an
 //! `io::ErrorKind::TimedOut` error around the future's unchanged output; [`util::race`] is the
 //! two-future select beneath it. Neither spawns, and both drop the future that lost.
+//! [`Reactor::tcp_connect_with_timeouts`](traits::Reactor::tcp_connect_with_timeouts) bounds a
+//! connection the same way, with an optional limit for each resolved address and an optional
+//! total deadline that also covers address resolution.
 //!
 //! # Example
 //!

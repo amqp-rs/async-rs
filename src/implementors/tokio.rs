@@ -257,7 +257,11 @@ impl Reactor for Tokio {
         let _enter = self.enter();
         #[cfg(unix)]
         {
-            Ok(unix::AsyncFdWrapper(tokio::io::unix::AsyncFd::new(socket)?))
+            // Its replacement, AsyncFd::register, is unsafe: the descriptor must stay the same
+            // open source while AsyncFd owns the socket, which the bounds on H do not promise.
+            #[expect(deprecated)]
+            let fd = tokio::io::unix::AsyncFd::new(socket)?;
+            Ok(unix::AsyncFdWrapper(fd))
         }
         #[cfg(not(unix))]
         {

@@ -36,6 +36,11 @@ method returns the runtime if another clone still owns it or it is called from a
 including a `spawn_blocking` task. Call it from an ordinary thread, not a runtime worker or an
 active async executor.
 
+`Runtime::is_runtime_shutdown_error()` recognises the error Tokio gives to I/O on a runtime that
+is shutting down, whichever kit backs the `Runtime`. No other backend has such an error: smol,
+async-io and async-global-executor run on process-wide executors and a process-wide reactor that
+are never shut down.
+
 `util::timeout(&reactor, duration, future)` bounds any future with a reactor sleep, without
 spawning. It resolves to `io::Result<Output>`, where an elapsed deadline is a `TimedOut` error and
 the future's own output is kept as is, so a fallible future gives a nested result. The sleep is

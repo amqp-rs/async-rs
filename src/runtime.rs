@@ -15,8 +15,8 @@ use std::{
 /// A full-featured async runtime that combines an executor and a reactor.
 ///
 /// `Runtime<RK>` wraps any [`RuntimeKit`] and adds higher-level helpers such as
-/// domain-name resolution ([`Runtime::to_socket_addrs`]) and runtime-shutdown
-/// error detection ([`Runtime::is_runtime_shutdown_error`]).
+/// domain-name resolution ([`Runtime::to_socket_addrs`]) and detection of Tokio's
+/// runtime-shutdown error ([`Runtime::is_runtime_shutdown_error`]).
 ///
 /// Concrete type aliases — `NoopRuntime`, `SmolRuntime`, `TokioRuntime` — are
 /// provided for each built-in backend and are the usual entry points.
@@ -45,12 +45,23 @@ impl<RK: RuntimeKit> Runtime<RK> {
         }
     }
 
-    /// Check if an `std::io::Error` is a runtime shutdown error
+    /// Check if an `std::io::Error` is Tokio's runtime shutdown error
     ///
-    /// Only tokio's shutdown error is recognised, and it is recognised by its value alone: no
+    /// Tokio fails I/O that belongs to a runtime being shut down with a dedicated error, which
+    /// `tokio::runtime::is_rt_shutdown_err` identifies. It is recognised by its value alone: no
     /// runtime is consulted, so the answer does not depend on which kit backs this `Runtime` nor
-    /// on where the error came from. What this does *not* do is ask the kit about its own
-    /// shutdown errors, so a `SmolRuntime` gets `false` for anything smol-specific.
+    /// on where the error came from, and a Tokio reactor composed into another kit is covered.
+    /// Without the `tokio` feature the answer is always `false`.
+    ///
+    /// The check is Tokio-specific because no other built-in backend has such an error. smol,
+    /// async-io and async-global-executor run on process-wide executors and a process-wide
+    /// reactor that are never shut down, and none of them builds an error for a stopped runtime
+    /// or reactor. [`Noop`](crate::Noop) performs no I/O. A custom [`RuntimeKit`] is not asked
+    /// about an error of its own.
+    ///
+    /// Task outcomes are a separate matter. Awaiting a [`Task`] that its
+    /// Tokio runtime dropped while shutting down panics, like awaiting a canceled one, so there
+    /// is no error for this check to look at.
     pub fn is_runtime_shutdown_error(&self, err: &io::Error) -> bool {
         #[cfg(feature = "tokio")]
         if tokio::runtime::is_rt_shutdown_err(err) {

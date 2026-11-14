@@ -311,20 +311,37 @@ impl Reactor for Tokio {
 /// then do not depend on where they are made from. When there is none either, the future resolves
 /// to the `NO_RUNTIME` error and the wrapped one is never polled.
 ///
+/// The future is dropped within that context too: a caller that gives up on it, as a timeout
+/// does, destroys it wherever it happens to be, and the destructors of what the future holds may
+/// need the runtime as much as its polls do.
+///
 /// Only the handle is kept so a pending connection does not extend the owned runtime's lifetime
 /// after the caller drops the kit. Polling it after shutdown may then fail to connect.
 pub(super) struct InTokioContext<F: Future> {
     handle: Option<Handle>,
     // Boxed to get a stable address without hand-rolling a pin projection, as util::join does.
-    fut: Pin<Box<F>>,
+    // Only taken out to be dropped.
+    fut: Option<Pin<Box<F>>>,
 }
 
 impl<F: Future> InTokioContext<F> {
     pub(super) fn new(handle: Option<Handle>, fut: F) -> Self {
         Self {
             handle,
-            fut: Box::pin(fut),
+            fut: Some(Box::pin(fut)),
         }
+    }
+}
+
+impl<F: Future> Drop for InTokioContext<F> {
+    fn drop(&mut self) {
+        // Entering panics once the thread's tokio context is gone, which is the case while the
+        // thread's locals are being destroyed: the future is then dropped as it is.
+        let _enter = match Handle::try_current() {
+            Err(error) if error.is_thread_local_destroyed() => None,
+            _ => self.handle.as_ref().map(Handle::enter),
+        };
+        self.fut = None;
     }
 }
 
@@ -343,7 +360,11 @@ impl<T, F: Future<Output = io::Result<T>>> Future for InTokioContext<F> {
             this.handle = Some(handle);
         }
         let _enter = this.handle.as_ref().map(Handle::enter);
-        this.fut.as_mut().poll(cx)
+        this.fut
+            .as_mut()
+            .expect("the future is only taken out to be dropped")
+            .as_mut()
+            .poll(cx)
     }
 }
 
@@ -759,6 +780,44 @@ mod tests {
         }));
         assert!(first.is_pending());
         assert!(crate::util::simple_block_on(fut).unwrap());
+    }
+
+    // The wrapped future is destroyed within the runtime it is polled in, wherever it is dropped:
+    // what it holds may need that runtime in its destructor.
+    #[test]
+    fn context_is_entered_to_drop_the_future() {
+        struct RecordsContext(std::sync::mpsc::Sender<bool>);
+
+        impl Drop for RecordsContext {
+            fn drop(&mut self) {
+                self.0.send(crate::util::inside_tokio()).unwrap();
+            }
+        }
+
+        let runtime = TokioRT::new().unwrap();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let hold = |record: RecordsContext| async move {
+            let _record = record;
+            std::future::pending::<io::Result<()>>().await
+        };
+
+        // Bound to a runtime, and dropped before its first poll.
+        let bound = InTokioContext::new(
+            Some(runtime.handle().clone()),
+            hold(RecordsContext(dropped_tx.clone())),
+        );
+        drop(bound);
+        assert!(dropped_rx.recv().unwrap());
+
+        // Bound by its first poll, and dropped while pending.
+        let mut unbound = InTokioContext::new(None, hold(RecordsContext(dropped_tx)));
+        let first = runtime.block_on(std::future::poll_fn(|cx| {
+            Poll::Ready(Pin::new(&mut unbound).poll(cx))
+        }));
+        assert!(first.is_pending());
+        assert!(!crate::util::inside_tokio());
+        drop(unbound);
+        assert!(dropped_rx.recv().unwrap());
     }
 
     // register hands back an io::Result too, so it owes the caller the same answer connect gives

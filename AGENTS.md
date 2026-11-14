@@ -1,19 +1,27 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents working with code in this repository.
 
 ## Commands
 
+CI denies warnings: it builds and tests with `RUSTFLAGS="-D warnings"` and documents with
+`RUSTDOCFLAGS="-D warnings"`.
+
 ```bash
 # Build / check
-cargo check --all --bins --examples --tests --all-features
+cargo hack check --each-feature --workspace --all-targets --locked
 
-# Test
-cargo test
+# Test: the default feature, every feature together, then each other backend by itself
+cargo test --locked
+cargo test --locked --all-features
+cargo test --locked --no-default-features --features smol
+cargo test --locked --no-default-features --features async-global-executor,async-io
+cargo test --locked --no-default-features --features hickory-dns
 
 # Lint
-cargo clippy --all-features -- -W clippy::all
+cargo hack clippy --each-feature --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
+cargo hack doc --each-feature --workspace --no-deps --document-private-items --locked
 ```
 
 MSRV is **1.88.0** (Rust edition 2024).

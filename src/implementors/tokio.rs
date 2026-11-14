@@ -422,7 +422,7 @@ mod unix {
     impl<H: Read + Write + AsSysFd> AsyncFdWrapper<H> {
         /// Run `f` once the descriptor is ready for `direction`: again for as long as the handle
         /// reports `Interrupted`, and after the next event when it reports `WouldBlock`, which
-        /// clears the readiness.
+        /// clears the readiness, or in the next poll on a direction Tokio reports as closed.
         fn poll_io<R>(
             &mut self,
             cx: &mut Context<'_>,
@@ -435,8 +435,20 @@ mod unix {
                     Direction::Write => self.0.poll_write_ready_mut(cx),
                 };
                 let mut guard = ready!(ready)?;
+                let closed = match direction {
+                    Direction::Read => guard.ready().is_read_closed(),
+                    Direction::Write => guard.ready().is_write_closed(),
+                };
                 if let Ok(result) = guard.try_io(|socket| retry_interrupted(|| f(socket))) {
                     return Poll::Ready(result);
+                }
+                if closed {
+                    // Tokio never clears the closed state of a direction, so its readiness stays
+                    // reported and there is no event to wait for: asking for it again within this
+                    // poll would call the handle in a loop for as long as it has nothing to give.
+                    // Yield to the executor instead.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
             }
         }
@@ -767,6 +779,88 @@ mod tests {
     #[cfg(unix)]
     fn registered_stream_retries_interrupted_io() {
         crate::util::interrupt::test::interrupted_io_contract(|| Runtime::tokio().unwrap());
+    }
+
+    // Tokio keeps reporting the readiness of a direction once it is closed. A handle answering
+    // `WouldBlock` there has to be left for a later poll, not asked again within the same one.
+    #[test]
+    #[cfg(unix)]
+    fn registered_stream_does_not_spin_on_a_closed_direction() {
+        use std::{
+            future::poll_fn,
+            os::unix::{
+                io::{AsFd, AsRawFd, BorrowedFd, RawFd},
+                net::UnixStream,
+            },
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        /// A socket whose first reads report `WouldBlock` whatever it holds, as a handle with
+        /// buffers of its own does while it has something else to complete first.
+        struct Reluctant {
+            socket: UnixStream,
+            refusals: usize,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl Read for Reluctant {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if self.refusals > 0 {
+                    self.refusals -= 1;
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.socket.read(buf)
+            }
+        }
+
+        impl Write for Reluctant {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.socket.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.socket.flush()
+            }
+        }
+
+        impl AsFd for Reluctant {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                self.socket.as_fd()
+            }
+        }
+
+        impl AsRawFd for Reluctant {
+            fn as_raw_fd(&self) -> RawFd {
+                self.socket.as_raw_fd()
+            }
+        }
+
+        let (socket, peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        // The peer is gone, so the read direction is closed for good.
+        drop(peer);
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let read = crate::util::test::with_timeout(move || {
+            let runtime = Runtime::tokio().unwrap();
+            let socket = Reluctant {
+                socket,
+                refusals: 3,
+                reads: counted.clone(),
+            };
+            let mut stream = runtime.register(socket).expect("register");
+            runtime.block_on(poll_fn(|cx| {
+                let before = counted.load(Ordering::SeqCst);
+                let read = Pin::new(&mut stream).poll_read(cx, &mut [0_u8; 1]);
+                let asked = counted.load(Ordering::SeqCst) - before;
+                assert!(asked <= 1, "the handle was asked {asked} times in one poll");
+                read
+            }))
+        });
+        assert_eq!(read.expect("read"), 0);
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
     }
 
     #[test]

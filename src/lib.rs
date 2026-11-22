@@ -100,6 +100,11 @@ pub mod traits;
 mod implementors;
 pub use implementors::*;
 
+// Runs the README's example, which uses Tokio, as a doctest.
+#[cfg(all(doctest, feature = "tokio"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub mod util;
 
 mod sys;

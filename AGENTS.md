@@ -24,6 +24,9 @@ cargo fmt --all -- --check
 cargo hack doc --each-feature --workspace --no-deps --document-private-items --locked
 ```
 
+The README's example runs as a doctest (`ReadmeDoctests` in `src/lib.rs`) when the `tokio`
+feature is enabled, which `hickory-dns` implies.
+
 MSRV is **1.89.0** (Rust edition 2024).
 
 ## Architecture

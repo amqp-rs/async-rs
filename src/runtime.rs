@@ -64,12 +64,14 @@ impl<RK: RuntimeKit> Runtime<RK> {
     /// is no error for this check to look at.
     pub fn is_runtime_shutdown_error(&self, err: &io::Error) -> bool {
         #[cfg(feature = "tokio")]
-        if tokio::runtime::is_rt_shutdown_err(err) {
-            return true;
+        {
+            tokio::runtime::is_rt_shutdown_err(err)
         }
         #[cfg(not(feature = "tokio"))]
-        let _ = err;
-        false
+        {
+            let _ = err;
+            false
+        }
     }
 }
 

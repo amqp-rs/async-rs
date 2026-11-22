@@ -27,7 +27,7 @@ cargo hack doc --each-feature --workspace --no-deps --document-private-items --l
 The README's example runs as a doctest (`ReadmeDoctests` in `src/lib.rs`) when the `tokio`
 feature is enabled, which `hickory-dns` implies.
 
-MSRV is **1.89.0** (Rust edition 2024).
+MSRV is **1.89.0** (Rust edition 2024). The README states it too.
 
 ## Architecture
 

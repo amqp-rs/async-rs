@@ -17,6 +17,8 @@ application picks Tokio, smol or async-global-executor and hands the library a
 `Runtime` for it. Cargo features select the backends, and several can be
 enabled together. The lapin AMQP client is built on it.
 
+The minimum supported Rust version is 1.89.
+
 ## Feature flags
 
 | Flag | Notes |

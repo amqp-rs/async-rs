@@ -10,11 +10,12 @@
 
 </div>
 
-Provides a unified `Runtime` type and traits such as `Executor`, `Reactor`, and
-`AsyncToSocketAddrs` that abstract over Tokio, smol, and async-global-executor.
-Features enable implementations and may be combined. Applications choose a
-runtime when constructing `Runtime`; library crates can use generic trait
-bounds to remain runtime-agnostic.
+async-rs lets a library spawn tasks, run blocking code, use timers and open TCP
+connections while leaving the choice of async runtime to the application that
+uses it. The library is written against the `Executor` and `Reactor` traits; the
+application picks Tokio, smol or async-global-executor and hands the library a
+`Runtime` for it. Cargo features select the backends, and several can be
+enabled together. The lapin AMQP client is built on it.
 
 ## Feature flags
 

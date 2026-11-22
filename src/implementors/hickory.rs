@@ -561,7 +561,7 @@ mod tests {
         let waker = Waker::from(Arc::new(Notify(woken_tx)));
         let mut cx = Context::from_waker(&waker);
         let addrs = HickoryToSocketAddrs::new("pending.async-rs.test.".to_owned(), 80);
-        let mut lookup = Box::pin(AsyncToSocketAddrs::to_socket_addrs(addrs));
+        let mut lookup = std::pin::pin!(AsyncToSocketAddrs::to_socket_addrs(addrs));
         let runtime = Runtime::new().expect("runtime");
         {
             let _enter = runtime.enter();

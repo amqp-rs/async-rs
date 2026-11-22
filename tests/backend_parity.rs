@@ -21,7 +21,7 @@ use std::{task::Poll, time::Duration};
 
 #[cfg(feature = "async-io")]
 fn first_interval_tick_is_ready<R: Reactor>(reactor: &R) {
-    let mut ticks = Box::pin(reactor.interval(Duration::from_secs(30)));
+    let mut ticks = std::pin::pin!(reactor.interval(Duration::from_secs(30)));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
         ticks.as_mut().poll_next(&mut cx),

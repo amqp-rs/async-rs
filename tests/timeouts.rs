@@ -516,7 +516,7 @@ mod active {
         use std::task::{Context, Waker};
 
         let dropped = AtomicBool::new(false);
-        let mut bounded = Box::pin(timeout(
+        let mut bounded = std::pin::pin!(timeout(
             &async_rs::AsyncIO,
             Duration::from_millis(5),
             Stuck(&dropped),

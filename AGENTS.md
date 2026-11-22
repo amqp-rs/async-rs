@@ -24,7 +24,7 @@ cargo fmt --all -- --check
 cargo hack doc --each-feature --workspace --no-deps --document-private-items --locked
 ```
 
-MSRV is **1.88.0** (Rust edition 2024).
+MSRV is **1.89.0** (Rust edition 2024).
 
 ## Architecture
 

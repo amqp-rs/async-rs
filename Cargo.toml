@@ -1,6 +1,6 @@
 [package]
 name = "async-rs"
-version = "0.8.13"
+version = "0.8.14"
 edition = "2024"
 authors = ["Marc-Antoine Perennou <Marc-Antoine@Perennou.com>"]
 description = "Async runtime abstraction"
@@ -10,7 +10,7 @@ documentation = "https://docs.rs/async-rs"
 keywords = ["async", "runtime", "futures", "executor"]
 categories = ["asynchronous", "concurrency"]
 license = "BSD-2-Clause"
-rust-version = "1.88.0"
+rust-version = "1.89.0"
 
 [features]
 default = ["tokio"]
@@ -22,8 +22,8 @@ tokio = ["dep:async-compat", "dep:tokio", "dep:tokio-stream", "async-global-exec
 
 [dependencies]
 async-trait = "^0.1.89"
-futures-core = "^0.3"
-futures-io = "^0.3"
+futures-core = "^0.3.31"
+futures-io = "^0.3.28"
 
 [dependencies.async-compat]
 version = "^0.2.5"
@@ -35,7 +35,7 @@ optional = true
 default-features = false
 
 [dependencies.async-io]
-version = "^2.0"
+version = "^2.2.1"
 optional = true
 
 [dependencies.hickory-resolver]
@@ -55,7 +55,7 @@ default-features = false
 features = ["net", "rt", "rt-multi-thread", "time"]
 
 [dependencies.tokio-stream]
-version = "^0.1"
+version = "^0.1.1"
 optional = true
 
 [dev-dependencies.tokio]

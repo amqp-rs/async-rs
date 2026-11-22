@@ -1,7 +1,7 @@
 <div align="center">
 
 [![API Docs](https://docs.rs/async-rs/badge.svg)](https://docs.rs/async-rs)
-[![Build status](https://github.com/amqp-rs/async-rs/actions/workflows/build-and-test.yaml/badge.svg)](https://github.com/amqp-rs/async-rs/actions/workflows/build-and-test.yaml)
+[![Build status](https://github.com/amqp-rs/async-rs/actions/workflows/build-and-test.yml/badge.svg)](https://github.com/amqp-rs/async-rs/actions/workflows/build-and-test.yml)
 [![Downloads](https://img.shields.io/crates/d/async-rs.svg)](https://crates.io/crates/async-rs)
 [![Dependency Status](https://deps.rs/repo/github/amqp-rs/async-rs/status.svg)](https://deps.rs/repo/github/amqp-rs/async-rs)
 [![LICENSE](https://img.shields.io/crates/l/async-rs)](LICENSE)
